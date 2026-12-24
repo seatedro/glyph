@@ -117,16 +117,62 @@ pub fn FrameBuffer(comptime T: type) type {
     };
 }
 
-fn rationalToRate(rate: av.AVRational) ?f64 {
-    if (rate.num <= 0 or rate.den <= 0) return null;
-    return @as(f64, @floatFromInt(rate.num)) / @as(f64, @floatFromInt(rate.den));
+/// Export frame rates above this are rejected instead of duplicating frames without end.
+const max_frame_rate = 1000;
+
+/// Largest width or height an export may have. It is also libx264's limit.
+const max_dimension = 16384;
+
+/// Browsers slow a GIF down when a frame lasts less than two hundredths of a second.
+const min_gif_delay = 2;
+
+/// A jump this long in a stream with discontinuous timestamps is a splice, not a pause.
+const max_splice_gap_seconds = 10;
+
+const averror_eof = averrorTag("EOF ");
+const averror_invalid_data = averrorTag("INDA");
+const averror_again = -@as(c_int, av.EAGAIN);
+
+fn averrorTag(tag: *const [4]u8) c_int {
+    return -@as(c_int, @intCast(std.mem.readInt(u32, tag, .little)));
+}
+
+/// Logs FFmpeg's reason for a negative return code and turns it into `err`.
+fn checkAv(ret: c_int, err: anytype) @TypeOf(err)!void {
+    if (ret >= 0) return;
+    var buf: [av.AV_ERROR_MAX_STRING_SIZE]u8 = undefined;
+    _ = av.av_strerror(ret, &buf, buf.len);
+    log.err("{s}: {s}", .{ @errorName(err), std.mem.sliceTo(&buf, 0) });
+    return err;
+}
+
+fn allocFrame() error{OutOfMemory}!*av.AVFrame {
+    return av.av_frame_alloc() orelse error.OutOfMemory;
+}
+
+fn freeFrame(frame: *av.AVFrame) void {
+    var ptr: ?*av.AVFrame = frame;
+    av.av_frame_free(@ptrCast(&ptr));
+}
+
+fn isValidRate(rate: av.AVRational) bool {
+    return rate.num > 0 and rate.den > 0;
+}
+
+fn invert(rate: av.AVRational) av.AVRational {
+    return .{ .num = rate.den, .den = rate.num };
 }
 
 /// Containers may report an unknown rate as 0/0.
-fn streamFrameRate(stream: *av.AVStream) f64 {
-    return rationalToRate(stream.r_frame_rate) orelse
-        rationalToRate(stream.avg_frame_rate) orelse
-        25;
+fn streamRate(stream: *const av.AVStream) av.AVRational {
+    if (isValidRate(stream.r_frame_rate)) return stream.r_frame_rate;
+    if (isValidRate(stream.avg_frame_rate)) return stream.avg_frame_rate;
+    return .{ .num = 25, .den = 1 };
+}
+
+fn streamFrameRate(stream: *const av.AVStream) f64 {
+    const rate = streamRate(stream);
+    return @as(f64, @floatFromInt(rate.num)) / @as(f64, @floatFromInt(rate.den));
 }
 
 fn validateFrameRate(rate: f64) !f64 {
@@ -134,40 +180,202 @@ fn validateFrameRate(rate: f64) !f64 {
     return rate;
 }
 
+/// The nearest fraction in thousandths, or null when the rate is above max_frame_rate.
+fn rateToRational(rate: f64) ?av.AVRational {
+    if (rate > max_frame_rate) return null;
+    const num: u32 = @intFromFloat(@max(@round(rate * 1000), 1));
+    const divisor = std.math.gcd(num, 1000);
+    return .{ .num = @intCast(num / divisor), .den = @intCast(1000 / divisor) };
+}
+
 fn bufferCapacity(frame_rate: f64) usize {
     return @intFromFloat(std.math.clamp(frame_rate * buffer_seconds, 1, max_buffered_frames));
 }
 
-fn isGifOutput(args: core.CoreParams) bool {
-    if (args.output) |output_path| {
-        return std.mem.eql(u8, std.fs.path.extension(output_path), ".gif");
-    }
-    return false;
+fn hasGifExtension(path: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".gif");
 }
 
-const ScalerSpec = struct {
-    src_w: c_int,
-    src_h: c_int,
-    src_fmt: c_int,
-    dst_w: c_int,
-    dst_h: c_int,
-    dst_fmt: c_int,
+fn estimateRemainingSeconds(total_frames: usize, done_frames: usize, elapsed_seconds: f64) usize {
+    if (done_frames == 0) return 0;
+    const seconds_per_frame = elapsed_seconds / @as(f64, @floatFromInt(done_frames));
+    return std.math.lossyCast(usize, seconds_per_frame * @as(f64, @floatFromInt(total_frames -| done_frames)));
+}
+
+const Size = struct {
+    w: c_int,
+    h: c_int,
+
+    /// The frame the ASCII renderer works on: the scaled source, cut to whole blocks.
+    fn forRendering(src: Size, scale: f32, block_size: u8) !Size {
+        if (block_size == 0) return error.InvalidBlockSize;
+        if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidScale;
+        return .{
+            .w = try scaleToBlocks(src.w, scale, block_size),
+            .h = try scaleToBlocks(src.h, scale, block_size),
+        };
+    }
+
+    /// The encoded frame: the source size, or the rendered size once scaled.
+    /// 4:2:0 formats need even dimensions.
+    fn forEncoding(src: Size, rendered: Size, scale: f32, even: bool) !Size {
+        const base = if (scale == 1.0) src else rendered;
+        if (!even) return base;
+        if (base.w < 2 or base.h < 2) return error.OutputTooSmall;
+        return .{ .w = base.w & ~@as(c_int, 1), .h = base.h & ~@as(c_int, 1) };
+    }
+
+    fn scaleToBlocks(len: c_int, scale: f32, block_size: u8) !c_int {
+        const scaled = @round(@as(f64, @floatFromInt(len)) / scale);
+        if (scaled > max_dimension) return error.OutputTooLarge;
+        const blocks = @divFloor(@as(c_int, @intFromFloat(scaled)), block_size);
+        if (blocks == 0) return error.OutputTooSmall;
+        return blocks * block_size;
+    }
 };
 
-fn makeScaler(spec: ScalerSpec) ?*av.struct_SwsContext {
-    return av.sws_getContext(
-        spec.src_w,
-        spec.src_h,
-        spec.src_fmt,
-        spec.dst_w,
-        spec.dst_h,
-        spec.dst_fmt,
-        av.SWS_BILINEAR,
-        null,
-        null,
-        null,
-    );
+/// Copies `rows` rows of `row_len` bytes between buffers whose rows may be padded.
+fn copyRows(dst: []u8, dst_stride: usize, src: []const u8, src_stride: usize, row_len: usize, rows: usize) void {
+    for (0..rows) |y| {
+        @memcpy(dst[y * dst_stride ..][0..row_len], src[y * src_stride ..][0..row_len]);
+    }
 }
+
+fn frameBytes(frame: *const av.AVFrame) []u8 {
+    const stride: usize = @intCast(frame.linesize[0]);
+    return frame.data[0][0 .. stride * @as(usize, @intCast(frame.height))];
+}
+
+/// A tightly packed copy of an RGB24 frame, whose own rows may be padded.
+fn packRgb(allocator: std.mem.Allocator, frame: *const av.AVFrame) !core.Image {
+    const w: usize = @intCast(frame.width);
+    const h: usize = @intCast(frame.height);
+    const data = try allocator.alloc(u8, w * h * 3);
+    copyRows(data, w * 3, frameBytes(frame), @intCast(frame.linesize[0]), w * 3, h);
+    return .{ .data = data, .width = w, .height = h, .channels = 3 };
+}
+
+/// Maps source timestamps to output ticks.
+const Timeline = struct {
+    src_tb: av.AVRational,
+    /// One output tick: a frame period when resampling, otherwise the output's time base.
+    out_tb: av.AVRational,
+    /// Used for frames that carry no duration, in source ticks.
+    frame_duration: i64,
+    /// Longer jumps are replaced by one frame duration, in source ticks.
+    max_gap: i64 = std.math.maxInt(i64),
+    start_at_zero: bool,
+    first: ?i64 = null,
+    last: i64 = 0,
+    last_duration: i64 = 0,
+
+    /// Records a decoded frame and returns its source timestamp, which always increases.
+    fn stamp(self: *Timeline, pts: i64, duration: i64) i64 {
+        const missing = pts == av.AV_NOPTS_VALUE;
+        if (self.first == null) {
+            self.last = if (missing) 0 else pts;
+            self.first = self.last;
+        } else if (missing or pts <= self.last or pts -| self.last > self.max_gap) {
+            self.last += self.last_duration;
+        } else {
+            self.last = pts;
+        }
+        self.last_duration = if (duration > 0) duration else self.frame_duration;
+        return self.last;
+    }
+
+    fn tick(self: *const Timeline, pts: i64) i64 {
+        const first = self.first orelse return 0;
+        const base = if (self.start_at_zero) 0 else av.av_rescale_q(first, self.src_tb, self.out_tb);
+        return base + av.av_rescale_q(pts - first, self.src_tb, self.out_tb);
+    }
+
+    fn endTick(self: *const Timeline) i64 {
+        return self.tick(self.last + self.last_duration);
+    }
+};
+
+/// AVCOL_SPC_* and SWS_CS_* share values. Untagged video follows the usual SD/HD split.
+fn swsColorspace(colorspace: c_uint, height: c_int) c_int {
+    return switch (colorspace) {
+        av.AVCOL_SPC_BT709 => av.SWS_CS_ITU709,
+        av.AVCOL_SPC_FCC => av.SWS_CS_FCC,
+        av.AVCOL_SPC_BT470BG, av.AVCOL_SPC_SMPTE170M => av.SWS_CS_ITU601,
+        av.AVCOL_SPC_SMPTE240M => av.SWS_CS_SMPTE240M,
+        av.AVCOL_SPC_BT2020_NCL, av.AVCOL_SPC_BT2020_CL => av.SWS_CS_BT2020,
+        else => if (height > 576) av.SWS_CS_ITU709 else av.SWS_CS_ITU601,
+    };
+}
+
+fn isFullRange(frame: *const av.AVFrame) bool {
+    return switch (frame.format) {
+        av.AV_PIX_FMT_YUVJ420P, av.AV_PIX_FMT_YUVJ422P, av.AV_PIX_FMT_YUVJ444P, av.AV_PIX_FMT_YUVJ440P, av.AV_PIX_FMT_YUVJ411P => true,
+        else => frame.color_range == av.AVCOL_RANGE_JPEG,
+    };
+}
+
+/// Converts between frames, rebuilding the conversion when the source format changes mid-stream.
+const Scaler = struct {
+    const Source = struct { w: c_int, h: c_int, format: c_int, colorspace: c_int, full_range: bool };
+
+    ctx: ?*av.struct_SwsContext = null,
+    source: ?Source = null,
+
+    fn deinit(self: *Scaler) void {
+        av.sws_freeContext(self.ctx);
+    }
+
+    fn convert(self: *Scaler, src: *const av.AVFrame, dst: *av.AVFrame) !void {
+        // Encoders and filters may still hold a reference to the last picture.
+        try checkAv(av.av_frame_make_writable(dst), error.FailedToAllocFrameBuf);
+
+        const source: Source = .{
+            .w = src.width,
+            .h = src.height,
+            .format = src.format,
+            .colorspace = swsColorspace(src.colorspace, src.height),
+            .full_range = isFullRange(src),
+        };
+        if (self.source == null or !std.meta.eql(self.source.?, source)) {
+            self.source = null;
+            self.ctx = av.sws_getCachedContext(
+                self.ctx,
+                src.width,
+                src.height,
+                src.format,
+                dst.width,
+                dst.height,
+                dst.format,
+                av.SWS_BILINEAR,
+                null,
+                null,
+                null,
+            ) orelse return error.FailedToCreateScaler;
+            // Fails harmlessly when neither side is YUV.
+            _ = av.sws_setColorspaceDetails(
+                self.ctx,
+                av.sws_getCoefficients(source.colorspace),
+                @intFromBool(source.full_range),
+                av.sws_getCoefficients(swsColorspace(dst.colorspace, dst.height)),
+                @intFromBool(isFullRange(dst)),
+                0,
+                1 << 16,
+                1 << 16,
+            );
+            self.source = source;
+        }
+
+        try checkAv(av.sws_scale(
+            self.ctx,
+            &src.data,
+            &src.linesize,
+            0,
+            src.height,
+            &dst.data,
+            &dst.linesize,
+        ), error.FailedToScaleFrame);
+    }
+};
 
 const GifFilter = struct {
     graph: *av.AVFilterGraph,
@@ -204,7 +412,7 @@ const GifFilter = struct {
         var graph_desc_buf: [256]u8 = undefined;
         const graph_desc = try std.fmt.bufPrintZ(
             &graph_desc_buf,
-            "[in]scale={d}:{d}:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=full[p];[s1][p]paletteuse=dither=sierra2_4a:new=1[out]",
+            "[in]scale={d}:{d}:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=single[p];[s1][p]paletteuse=dither=sierra2_4a:new=1[out]",
             .{ dst_w, dst_h },
         );
 
@@ -303,6 +511,7 @@ fn createDecoder(stream: *av.AVStream) !*av.AVCodecContext {
     ) < 0) {
         return error.FailedToSetCodecParams;
     }
+    codex_ctx.*.pkt_timebase = stream.time_base;
     if (av.avcodec_open2(
         codex_ctx,
         decoder,
@@ -336,84 +545,170 @@ fn setEncoderOption(enc_ctx: *av.AVCodecContext, key: []const u8, value: []const
     return false;
 }
 
-fn createEncoder(
-    codec_ctx: *av.AVCodecContext,
-    stream: *av.AVStream,
-    args: core.CoreParams,
-) !*av.AVCodecContext {
-    const encoder = if (args.codec) |codec| av.avcodec_find_encoder_by_name(codec.ptr) orelse return error.EncoderNotFound else blk: {
-        if (args.output) |output_path| {
-            const ext = std.fs.path.extension(output_path);
-            if (std.mem.eql(u8, ext, ".gif")) {
-                break :blk av.avcodec_find_encoder_by_name("gif") orelse return error.EncoderNotFound;
+/// Used when the container takes them, best first.
+const preferred_encoders = [_][:0]const u8{ "libx265", "libx264", "h264_nvenc", "h264_videotoolbox", "mpeg4" };
+
+fn hasName(name: [*c]const u8, comptime names: []const []const u8) bool {
+    if (name == null) return false;
+    inline for (names) |n| {
+        if (std.mem.eql(u8, std.mem.span(name), n)) return true;
+    }
+    return false;
+}
+
+fn outputFormat(path: []const u8) !*const av.AVOutputFormat {
+    const format = av.av_guess_format(null, path.ptr, null) orelse {
+        log.err("no video container matches {s}", .{path});
+        return error.UnsupportedOutputFormat;
+    };
+    if (hasName(format.*.name, &.{ "image2", "ico", "webp" })) {
+        log.err("{s} is a still image; video needs a video or .gif output", .{path});
+        return error.StillImageOutput;
+    }
+    return format;
+}
+
+const EncoderChoice = struct {
+    codec: *const av.AVCodec,
+    /// Picked for the container, so its default bitrate is ours to improve.
+    is_container_default: bool = false,
+};
+
+fn chooseEncoder(format: *const av.AVOutputFormat, args: core.CoreParams) !EncoderChoice {
+    if (args.codec) |name| {
+        if (std.mem.endsWith(u8, name, "_vaapi")) {
+            log.err("{s} needs a hardware frames context, which glyph does not set up", .{name});
+            return error.VaapiNotSupported;
+        }
+        const codec = av.avcodec_find_encoder_by_name(name.ptr) orelse return error.EncoderNotFound;
+        if (av.avformat_query_codec(format, codec.*.id, av.FF_COMPLIANCE_NORMAL) == 0) {
+            log.err("{s} files cannot hold {s} video", .{ format.name, name });
+            return error.CodecNotSupportedByContainer;
+        }
+        return .{ .codec = codec };
+    }
+
+    // The AVI muxer accepts H.264 and H.265, but few players can read the result.
+    if (!hasName(format.name, &.{"avi"})) {
+        for (preferred_encoders) |name| {
+            const codec = av.avcodec_find_encoder_by_name(name.ptr) orelse continue;
+            // The MPEG-TS muxer publishes no codec list.
+            if (hasName(format.name, &.{"mpegts"}) or
+                av.avformat_query_codec(format, codec.*.id, av.FF_COMPLIANCE_NORMAL) == 1)
+            {
+                return .{ .codec = codec };
             }
         }
-
-        break :blk av.avcodec_find_encoder_by_name("libx265") orelse
-            av.avcodec_find_encoder_by_name("libx264") orelse
-            av.avcodec_find_encoder_by_name("h264_nvenc") orelse
-            av.avcodec_find_encoder_by_name("h264_vaapi") orelse
-            av.avcodec_find_encoder_by_name("h264_videotoolbox") orelse
-            av.avcodec_find_encoder_by_name("mpeg4") orelse
-            return error.EncoderNotFound;
-    };
-
-    const enc_ctx = av.avcodec_alloc_context3(encoder);
-    if (enc_ctx == null) {
-        return error.FailedToAllocCodecCtx;
     }
 
-    enc_ctx.*.width = codec_ctx.width;
-    enc_ctx.*.height = codec_ctx.height;
+    const id = av.av_guess_codec(format, null, args.output.?.ptr, null, av.AVMEDIA_TYPE_VIDEO);
+    const codec: ?*const av.AVCodec = av.avcodec_find_encoder(id);
+    // Without a software encoder FFmpeg offers hardware ones, which need a device glyph does not set up.
+    if (codec == null or (codec.?.capabilities & av.AV_CODEC_CAP_HARDWARE) != 0) {
+        log.err("this build has no {s} encoder for {s} files", .{ av.avcodec_get_name(id), format.name });
+        return error.EncoderNotFound;
+    }
+    return .{ .codec = codec.?, .is_container_default = true };
+}
 
-    const is_gif_encoder = if (args.output) |output_path|
-        std.mem.eql(u8, std.fs.path.extension(output_path), ".gif")
-    else
-        false;
+const OutputRate = struct {
+    rate: av.AVRational,
+    /// Resample to exactly `rate`, dropping and repeating frames.
+    fixed: bool,
+};
 
-    if (is_gif_encoder) {
-        // Use PAL8 (palettized) for gif encoder together with paletteuse filter output.
-        // Set a stable time_base for GIF in centiseconds (1/100), so each increment of PTS is 1 frame delay unit.
-        enc_ctx.*.pix_fmt = av.AV_PIX_FMT_PAL8;
-        enc_ctx.*.time_base = .{ .num = 1, .den = 100 };
-        enc_ctx.*.framerate = .{
-            .num = codec_ctx.framerate.num,
-            .den = codec_ctx.framerate.den,
+fn chooseOutputRate(
+    stream: *const av.AVStream,
+    format: *const av.AVOutputFormat,
+    codec: *const av.AVCodec,
+    requested: ?f32,
+) !OutputRate {
+    const is_gif = codec.id == av.AV_CODEC_ID_GIF;
+    var rate = streamRate(stream);
+    if (requested) |r| {
+        rate = rateToRational(try validateFrameRate(r)) orelse {
+            log.err("--frame_rate {d} is above the export limit of {d}", .{ r, max_frame_rate });
+            return error.InvalidFrameRate;
         };
-    } else {
-        enc_ctx.*.pix_fmt = av.AV_PIX_FMT_YUV420P;
+        if (is_gif and rate.num > rate.den * (100 / min_gif_delay)) {
+            std.debug.print("warning: GIF output is limited to {d} fps\n", .{100 / min_gif_delay});
+            rate = .{ .num = 100 / min_gif_delay, .den = 1 };
+        }
+    }
 
-        const encoder_name = if (encoder.*.name) |name| std.mem.span(name) else "";
-        if (std.mem.eql(u8, encoder_name, "mpeg4")) {
-            enc_ctx.*.time_base = .{ .num = 1, .den = 25000 };
-        } else if (std.mem.eql(u8, encoder_name, "h264_nvenc") or std.mem.eql(u8, encoder_name, "hevc_nvenc")) {
-            enc_ctx.*.time_base = .{ .num = 1, .den = 90000 };
-            _ = av.av_opt_set(enc_ctx, "preset", "llhq", 0);
-            _ = av.av_opt_set(enc_ctx, "delay", "0", 0);
-            _ = av.av_opt_set(enc_ctx, "b_frames", "0", 0);
-            _ = av.av_opt_set(enc_ctx, "zerolatency", "1", 0);
-        } else if (std.mem.eql(u8, encoder_name, "h264_vaapi") or std.mem.eql(u8, encoder_name, "hevc_vaapi")) {
-            // TODO(ro): Implement VAAPI hardware frames context setup
-            // VAAPI encoders require proper hardware device context and frames allocation
-            // See: https://ffmpeg.org/doxygen/trunk/vaapi__encode_8c_source.html
-            @panic("VAAPI encoders are not implemented yet - requires hardware frames context setup");
-        } else {
-            enc_ctx.*.time_base = stream.time_base;
+    // AVI and Ogg count frames instead of storing timestamps, and MPEG-1/2 only allow certain rates.
+    const needs_fixed_rate = codec.supported_framerates != null or hasName(format.name, &.{ "avi", "ogg", "ogv" });
+    if (requested == null and needs_fixed_rate and
+        rate.num > rate.den *| 120 and isValidRate(stream.avg_frame_rate))
+    {
+        // Variable-rate streams report their timestamp resolution as r_frame_rate.
+        rate = stream.avg_frame_rate;
+    }
+    if (codec.supported_framerates != null) {
+        // The list also holds slower rates that the encoder only opens in a nonstandard mode.
+        if (@as(i64, rate.num) * 1001 < @as(i64, rate.den) * 24000) rate = .{ .num = 24000, .den = 1001 };
+        rate = codec.supported_framerates[@intCast(av.av_find_nearest_q_idx(rate, codec.supported_framerates))];
+    }
+    return .{ .rate = rate, .fixed = requested != null or needs_fixed_rate };
+}
+
+fn createEncoder(
+    stream: *const av.AVStream,
+    format: *const av.AVOutputFormat,
+    choice: EncoderChoice,
+    size: Size,
+    output_rate: OutputRate,
+    args: core.CoreParams,
+) !*av.AVCodecContext {
+    var enc_ctx: *av.AVCodecContext = av.avcodec_alloc_context3(choice.codec) orelse return error.FailedToAllocCodecCtx;
+    errdefer av.avcodec_free_context(@ptrCast(&enc_ctx));
+
+    enc_ctx.width = size.w;
+    enc_ctx.height = size.h;
+    enc_ctx.framerate = output_rate.rate;
+    enc_ctx.flags |= av.AV_CODEC_FLAG_FRAME_DURATION;
+
+    if (choice.codec.id == av.AV_CODEC_ID_GIF) {
+        // Use PAL8 (palettized) for gif encoder together with paletteuse filter output.
+        enc_ctx.pix_fmt = av.AV_PIX_FMT_PAL8;
+        enc_ctx.time_base = .{ .num = 1, .den = 100 };
+    } else {
+        enc_ctx.pix_fmt = av.AV_PIX_FMT_YUV420P;
+        enc_ctx.colorspace = @intCast(swsColorspace(av.AVCOL_SPC_UNSPECIFIED, size.h));
+        enc_ctx.color_range = av.AVCOL_RANGE_MPEG;
+        enc_ctx.gop_size = 10;
+        enc_ctx.max_b_frames = if (hasName(format.name, &.{"avi"})) 0 else 1;
+        if ((format.flags & av.AVFMT_GLOBALHEADER) != 0) {
+            enc_ctx.flags |= av.AV_CODEC_FLAG_GLOBAL_HEADER;
         }
 
-        enc_ctx.*.framerate = .{
-            .num = codec_ctx.framerate.num,
-            .den = codec_ctx.framerate.den,
-        };
-        enc_ctx.*.gop_size = 10;
-        enc_ctx.*.max_b_frames = 1;
-        enc_ctx.*.flags |= av.AV_CODEC_FLAG_GLOBAL_HEADER;
-    }
+        enc_ctx.time_base = stream.time_base;
+        if (hasName(choice.codec.name, &.{"mpeg4"})) {
+            enc_ctx.time_base = .{ .num = 1, .den = 25000 };
+        } else if (hasName(choice.codec.name, &.{ "h264_nvenc", "hevc_nvenc" })) {
+            enc_ctx.time_base = .{ .num = 1, .den = 90000 };
+            enc_ctx.max_b_frames = 0;
+            const low_latency = [_][2][:0]const u8{
+                .{ "preset", "p7" }, .{ "tune", "ll" }, .{ "delay", "0" }, .{ "zerolatency", "1" },
+            };
+            for (low_latency) |opt| {
+                if (!setEncoderOption(enc_ctx, opt[0], opt[1])) log.warn("NVENC rejected {s}={s}", .{ opt[0], opt[1] });
+            }
+        }
+        if (output_rate.fixed) enc_ctx.time_base = invert(output_rate.rate);
 
-    // Ensure the stride is aligned to 32 bytes (not needed for GIF)
-    if (!is_gif_encoder) {
-        const stride = (enc_ctx.*.width + 31) & ~@as(c_int, 31);
-        _ = av.av_opt_set(enc_ctx, "stride", stride, 0);
+        // These encoders default to 200 kb/s, which is unreadable for ASCII art.
+        if (choice.is_container_default and !args.ffmpeg_options.contains("b")) {
+            const quality: ?c_int = switch (choice.codec.id) {
+                av.AV_CODEC_ID_MPEG4, av.AV_CODEC_ID_MPEG1VIDEO, av.AV_CODEC_ID_MPEG2VIDEO => 3,
+                av.AV_CODEC_ID_THEORA => 7,
+                else => null,
+            };
+            if (quality) |q| {
+                enc_ctx.flags |= av.AV_CODEC_FLAG_QSCALE;
+                enc_ctx.global_quality = q * av.FF_QP2LAMBDA;
+            }
+        }
     }
 
     var it = args.ffmpeg_options.iterator();
@@ -425,10 +720,7 @@ fn createEncoder(
         }
     }
 
-    if (av.avcodec_open2(enc_ctx, encoder, null) < 0) {
-        return error.FailedToOpenEncoder;
-    }
-
+    try checkAv(av.avcodec_open2(enc_ctx, choice.codec, null), error.FailedToOpenEncoder);
     return enc_ctx;
 }
 
@@ -437,45 +729,72 @@ const OutputContext = struct {
     enc_ctx: *av.AVCodecContext,
     video_stream: *av.AVStream,
     audio_stream: ?*av.AVStream,
+
+    /// Sends one frame, or null to flush, and writes every packet that is ready.
+    fn encode(self: *const OutputContext, frame: ?*av.AVFrame) !void {
+        try checkAv(av.avcodec_send_frame(self.enc_ctx, frame), error.FailedToEncodeFrame);
+
+        var packet = av.av_packet_alloc() orelse return error.OutOfMemory;
+        defer av.av_packet_free(@ptrCast(&packet));
+        while (true) {
+            const ret = av.avcodec_receive_packet(self.enc_ctx, packet);
+            if (ret == averror_again or ret == averror_eof) return;
+            try checkAv(ret, error.FailedToEncodeFrame);
+
+            packet.*.stream_index = self.video_stream.index;
+            av.av_packet_rescale_ts(packet, self.enc_ctx.time_base, self.video_stream.time_base);
+            try checkAv(av.av_interleaved_write_frame(self.ctx, packet), error.FailedToWriteVideoPacket);
+        }
+    }
+
+    fn writeAudio(self: *const OutputContext, packet: *av.AVPacket, src_tb: av.AVRational) !void {
+        const stream = self.audio_stream.?;
+        packet.stream_index = stream.index;
+        av.av_packet_rescale_ts(packet, src_tb, stream.time_base);
+        try checkAv(av.av_interleaved_write_frame(self.ctx, packet), error.FailedToWriteAudioPacket);
+    }
+
+    /// Writes the trailer and releases the file, even when one of the steps fails.
+    fn finish(self: *const OutputContext) !void {
+        defer av.avformat_free_context(self.ctx);
+        const trailer = av.av_write_trailer(self.ctx);
+        const closed = av.avio_closep(&self.ctx.pb);
+        try checkAv(trailer, error.FailedToWriteTrailer);
+        try checkAv(closed, error.FailedToCloseOutputFile);
+    }
 };
-fn createOutputCtx(output_path: []const u8, enc_ctx: *av.AVCodecContext, audio_stream: ?*av.AVStream) !OutputContext {
-    var fmt_ctx: ?*av.AVFormatContext = null;
-    if (av.avformat_alloc_output_context2(&fmt_ctx, null, null, output_path.ptr) < 0) {
-        return error.FailedToCreateOutputCtx;
-    }
 
-    const video_stream = av.avformat_new_stream(fmt_ctx, null);
-    if (video_stream == null) {
-        return error.FailedToCreateNewStream;
-    }
+fn createOutputCtx(
+    output_path: []const u8,
+    format: *const av.AVOutputFormat,
+    enc_ctx: *av.AVCodecContext,
+    audio_stream: ?*av.AVStream,
+) !OutputContext {
+    var maybe_ctx: ?*av.AVFormatContext = null;
+    try checkAv(av.avformat_alloc_output_context2(&maybe_ctx, format, null, output_path.ptr), error.FailedToCreateOutputCtx);
+    const ctx = maybe_ctx.?;
+    errdefer av.avformat_free_context(ctx);
 
-    if (av.avcodec_parameters_from_context(video_stream.*.codecpar, enc_ctx) < 0) {
-        return error.FailedToSetCodecParams;
-    }
-
-    video_stream.*.time_base = enc_ctx.*.time_base;
+    const video_stream: *av.AVStream = av.avformat_new_stream(ctx, null) orelse return error.FailedToCreateNewStream;
+    try checkAv(av.avcodec_parameters_from_context(video_stream.codecpar, enc_ctx), error.FailedToSetCodecParams);
+    video_stream.time_base = enc_ctx.time_base;
+    video_stream.avg_frame_rate = enc_ctx.framerate;
 
     var audio_out_stream: ?*av.AVStream = null;
     if (audio_stream) |as| {
-        audio_out_stream = av.avformat_new_stream(fmt_ctx, null);
-        if (audio_out_stream == null) {
-            return error.FailedToCreateAudioStream;
-        }
-
-        if (av.avcodec_parameters_copy(audio_out_stream.?.*.codecpar, as.*.codecpar) < 0) {
-            return error.FailedToCopyAudioCodecParams;
-        }
+        const out: *av.AVStream = av.avformat_new_stream(ctx, null) orelse return error.FailedToCreateAudioStream;
+        try checkAv(av.avcodec_parameters_copy(out.codecpar, as.codecpar), error.FailedToCopyAudioCodecParams);
+        // The tag belongs to the input container. Zero lets the muxer choose its own.
+        out.codecpar.*.codec_tag = 0;
+        out.time_base = as.time_base;
+        audio_out_stream = out;
     }
 
-    if (av.avio_open(&fmt_ctx.?.pb, output_path.ptr, av.AVIO_FLAG_WRITE) < 0) {
-        return error.FailedToOpenOutputFile;
-    }
+    try checkAv(av.avio_open(&ctx.pb, output_path.ptr, av.AVIO_FLAG_WRITE), error.FailedToOpenOutputFile);
+    errdefer _ = av.avio_closep(&ctx.pb);
+    try checkAv(av.avformat_write_header(ctx, null), error.FailedToWriteHeader);
 
-    if (av.avformat_write_header(fmt_ctx, null) < 0) {
-        return error.FailedToWriteHeader;
-    }
-
-    return .{ .ctx = fmt_ctx.?, .enc_ctx = enc_ctx, .video_stream = video_stream, .audio_stream = audio_out_stream };
+    return .{ .ctx = ctx, .enc_ctx = enc_ctx, .video_stream = video_stream, .audio_stream = audio_out_stream };
 }
 
 fn openAudioStream(fmt_ctx: *av.AVFormatContext) !AVStream {
@@ -497,6 +816,15 @@ fn openAudioStream(fmt_ctx: *av.AVFormatContext) !AVStream {
     };
 }
 
+/// A decoded frame waiting to be drawn, with its place on the playback clock.
+const PlaybackFrame = struct {
+    data: []u8,
+    width: usize,
+    height: usize,
+    start_ns: i64,
+    end_ns: i64,
+};
+
 pub fn processVideo(allocator: std.mem.Allocator, args: core.CoreParams) !void {
     var input_ctx = try openInputVideo(args.input);
     defer av.avformat_close_input(@ptrCast(&input_ctx));
@@ -504,92 +832,166 @@ pub fn processVideo(allocator: std.mem.Allocator, args: core.CoreParams) !void {
     const stream_info = try openVideoStream(input_ctx);
     var dec_ctx = try createDecoder(stream_info.stream);
     defer av.avcodec_free_context(@ptrCast(&dec_ctx));
-
-    var enc_ctx: ?*av.AVCodecContext = null;
-    defer av.avcodec_free_context(@ptrCast(&enc_ctx));
-
-    if (args.output) |_| {
-        enc_ctx = try createEncoder(dec_ctx, stream_info.stream, args);
-        if (args.scale > 0 and args.scale != 1.0) {
-            const bs: usize = @intCast(args.block_size);
-            const base_w: usize = @intCast(dec_ctx.width);
-            const base_h: usize = @intCast(dec_ctx.height);
-            const scaled_w: usize = @intFromFloat(@round(@as(f32, @floatFromInt(base_w)) / args.scale));
-            const scaled_h: usize = @intFromFloat(@round(@as(f32, @floatFromInt(base_h)) / args.scale));
-            // Align to block size (and clamp to minimum 1)
-            const aligned_w: usize = @max((if (bs > 0) scaled_w / bs * bs else scaled_w), 1);
-            const aligned_h: usize = @max((if (bs > 0) scaled_h / bs * bs else scaled_h), 1);
-            enc_ctx.?.width = @intCast(aligned_w);
-            enc_ctx.?.height = @intCast(aligned_h);
-        }
-    }
+    if (dec_ctx.width <= 0 or dec_ctx.height <= 0) return error.InvalidVideoDimensions;
 
     const input_frame_rate = streamFrameRate(stream_info.stream);
     const target_frame_rate = try validateFrameRate(args.frame_rate orelse input_frame_rate);
-    const frame_time_ns = std.math.lossyCast(u64, 1e9 / target_frame_rate);
-    log.info("fps_in={d:.2} fps_out={d:.2} frame_ns={d}", .{ input_frame_rate, target_frame_rate, frame_time_ns });
+    log.info("fps_in={d:.2} fps_out={d:.2}", .{ input_frame_rate, target_frame_rate });
 
-    var audio_stream_info: ?AVStream = null;
-    if (args.keep_audio and args.output != null) {
-        audio_stream_info = openAudioStream(input_ctx) catch |err| blk: {
-            if (err == error.AudioStreamNotFound) {
-                log.info("No audio stream; continue without audio", .{});
-                break :blk null;
-            } else {
-                return err;
-            }
-        };
-    }
-
-    var op: ?OutputContext = null;
-    var t: term = undefined;
-    if (args.output) |output| {
-        op = try createOutputCtx(output, enc_ctx.?, if (audio_stream_info) |asi| asi.stream else null);
-        // Set up progress bar
+    const input: Input = .{ .ctx = input_ctx, .video = stream_info, .dec_ctx = dec_ctx };
+    if (args.output) |output_path| {
+        try exportVideo(allocator, input, output_path, args);
     } else {
-        t = try term.init(allocator, args.ascii_chars);
+        try playVideo(allocator, input, target_frame_rate, args);
     }
-    defer {
-        if (op) |output| {
-            _ = av.av_write_trailer(output.ctx);
-            if ((output.ctx.oformat.*.flags & av.AVFMT_NOFILE) == 0) {
-                _ = av.avio_closep(&output.ctx.pb);
-            }
-            av.avformat_free_context(output.ctx);
+}
+
+fn exportVideo(allocator: std.mem.Allocator, source: Input, output_path: []const u8, args: core.CoreParams) !void {
+    var input = source;
+    const stream = input.video.stream;
+    const format = try outputFormat(output_path);
+    const is_gif = hasGifExtension(output_path);
+
+    const src_size: Size = .{ .w = input.dec_ctx.width, .h = input.dec_ctx.height };
+    const render_size, const encoded_size = exportSizes(src_size, args, !is_gif) catch |err| {
+        log.err("a {d}x{d} video at --scale {d} must fill at least one {d}-pixel block and stay within {d} pixels per side", .{ src_size.w, src_size.h, args.scale, args.block_size, max_dimension });
+        return err;
+    };
+
+    const choice = try chooseEncoder(format, args);
+    const output_rate = try chooseOutputRate(stream, format, choice.codec, args.frame_rate);
+    var enc_ctx = try createEncoder(stream, format, choice, encoded_size, output_rate, args);
+    defer av.avcodec_free_context(@ptrCast(&enc_ctx));
+
+    if (args.keep_audio) {
+        if (is_gif) {
+            std.debug.print("warning: GIF cannot hold audio, ignoring --keep_audio\n", .{});
         } else {
-            t.deinit();
+            input.audio = openAudioStream(input.ctx) catch |err| switch (err) {
+                error.AudioStreamNotFound => blk: {
+                    log.info("No audio stream; continue without audio", .{});
+                    break :blk null;
+                },
+            };
         }
     }
 
-    var view: term.TermSize = .{ .w = 0, .h = 0 };
-    if (op == null) {
-        view = .{ .w = t.size.w, .h = t.size.h -| reserved_rows };
-        if (view.w == 0 or view.h == 0) {
-            log.err("terminal is {d}x{d}, video playback needs at least 1 column and {d} rows", .{ t.size.w, t.size.h, reserved_rows + 1 });
-            return error.TerminalTooSmall;
-        }
+    const output = try createOutputCtx(output_path, format, enc_ctx, if (input.audio) |audio| audio.stream else null);
+    const exported = exportFrames(allocator, input, &output, render_size, output_rate, args);
+    // Finish even after an error, so that whatever was written stays playable.
+    const finished = output.finish();
+    try exported;
+    try finished;
+}
+
+fn exportSizes(src: Size, args: core.CoreParams, even: bool) !struct { Size, Size } {
+    const rendered = try src.forRendering(args.scale, args.block_size);
+    return .{ rendered, try src.forEncoding(rendered, args.scale, even) };
+}
+
+fn exportFrames(
+    allocator: std.mem.Allocator,
+    input: Input,
+    output: *const OutputContext,
+    render_size: Size,
+    output_rate: OutputRate,
+    args: core.CoreParams,
+) !void {
+    const enc_ctx = output.enc_ctx;
+    const is_gif = enc_ctx.codec_id == av.AV_CODEC_ID_GIF;
+
+    var target: FileTarget = .{
+        .allocator = allocator,
+        .args = args,
+        .output = output,
+        .tick_tb = if (output_rate.fixed) invert(output_rate.rate) else enc_ctx.time_base,
+        // A GIF frame can simply last longer.
+        .repeat = output_rate.fixed and !is_gif,
+        .frame = try allocFrame(),
+    };
+    defer target.deinit();
+    if (is_gif) {
+        target.gif = try GifFilter.init(render_size.w, render_size.h, enc_ctx.width, enc_ctx.height);
+    } else {
+        target.frame.format = enc_ctx.pix_fmt;
+        target.frame.width = enc_ctx.width;
+        target.frame.height = enc_ctx.height;
+        target.frame.colorspace = enc_ctx.colorspace;
+        target.frame.color_range = enc_ctx.color_range;
+        try checkAv(av.av_frame_get_buffer(target.frame, 0), error.FailedToAllocFrameBuf);
     }
 
-    var frame_buf = FrameBuffer(core.Image).init(allocator, bufferCapacity(target_frame_rate));
+    try producerTask(input, .{ .file = &target }, render_size, .{
+        .src_tb = input.video.stream.time_base,
+        .out_tb = target.tick_tb,
+        .frame_duration = frameDuration(input.video.stream),
+        .start_at_zero = is_gif,
+    }, if (is_gif and !output_rate.fixed) min_gif_delay else 1);
+    try target.flush();
+}
+
+fn playVideo(allocator: std.mem.Allocator, input: Input, frame_rate: f64, args: core.CoreParams) !void {
+    var t = try term.init(allocator, args.ascii_chars);
+    defer t.deinit();
+
+    const view: term.TermSize = .{ .w = t.size.w, .h = t.size.h -| reserved_rows };
+    if (view.w == 0 or view.h == 0) {
+        log.err("terminal is {d}x{d}, video playback needs at least 1 column and {d} rows", .{ t.size.w, t.size.h, reserved_rows + 1 });
+        return error.TerminalTooSmall;
+    }
+
+    var frame_buf = FrameBuffer(PlaybackFrame).init(allocator, bufferCapacity(frame_rate));
     defer frame_buf.deinit();
 
-    const producer_thread = try std.Thread.spawn(
-        .{},
-        producerTask,
-        .{ allocator, &frame_buf, input_ctx, stream_info, audio_stream_info, dec_ctx, op, view, args },
-    );
-    defer producer_thread.join();
+    const stream = input.video.stream;
+    var timeline: Timeline = .{
+        .src_tb = stream.time_base,
+        .out_tb = stream.time_base,
+        .frame_duration = frameDuration(stream),
+        .start_at_zero = true,
+    };
+    if ((input.ctx.iformat.*.flags & av.AVFMT_TS_DISCONT) != 0) {
+        timeline.max_gap = av.av_rescale_q(max_splice_gap_seconds, .{ .num = 1, .den = 1 }, stream.time_base);
+    }
+    if (args.frame_rate != null) {
+        if (rateToRational(frame_rate)) |rate| timeline.out_tb = invert(rate);
+    }
 
-    if (op != null) return;
+    var producer_error: ?anyerror = null;
+    const target: TerminalTarget = .{ .allocator = allocator, .frame_buf = &frame_buf, .view = view, .tick_tb = timeline.out_tb };
+    const producer = try std.Thread.spawn(.{}, playbackTask, .{ input, target, timeline, &producer_error });
 
-    // Consume the frames and render if we are targeting stdout.
-    // Closing on every exit path unblocks the producer before it is joined.
-    defer frame_buf.close();
+    const played = renderFrames(allocator, &frame_buf, &t, input.dec_ctx, view, args);
+    // Closing unblocks the producer before it is joined.
+    frame_buf.close();
+    producer.join();
+    try played;
+    if (producer_error) |err| return err;
+}
+
+fn playbackTask(input: Input, target: TerminalTarget, timeline: Timeline, result: *?anyerror) void {
+    defer target.frame_buf.setFinished();
+    const size: Size = .{ .w = input.dec_ctx.width, .h = input.dec_ctx.height };
+    producerTask(input, .{ .terminal = target }, size, timeline, 1) catch |err| {
+        // Closed means the consumer has stopped, so there is nothing left to do.
+        if (err != error.Closed) result.* = err;
+    };
+}
+
+/// Draws queued frames on time until the queue ends.
+fn renderFrames(
+    allocator: std.mem.Allocator,
+    frame_buf: *FrameBuffer(PlaybackFrame),
+    t: *term,
+    dec_ctx: *const av.AVCodecContext,
+    view: term.TermSize,
+    args: core.CoreParams,
+) !void {
     frame_buf.waitUntilReady();
 
     var processed_frames: usize = 0;
     const start_time = std.time.nanoTimestamp();
-    var last_frame_time = start_time;
+    var end_time = start_time;
     t.stats = .{
         .original_w = @intCast(dec_ctx.width),
         .original_h = @intCast(dec_ctx.height),
@@ -599,56 +1001,36 @@ pub fn processVideo(allocator: std.mem.Allocator, args: core.CoreParams) !void {
     try t.enableAsciiMode();
     defer t.disableAsciiMode() catch {};
 
-    while (true) {
-        const f = frame_buf.pop() orelse break;
+    while (frame_buf.pop()) |f| {
         defer allocator.free(f.data);
 
-        const target_time: i128 = start_time + (@as(i128, processed_frames) * @as(i128, frame_time_ns));
-        const curr_time = std.time.nanoTimestamp();
-        const sleep_duration: i128 = target_time - curr_time;
-
-        if (sleep_duration > 0) {
-            std.time.sleep(@as(u64, @intCast(sleep_duration)));
-        } else {
-            // If we are lagging behind, we should probably log that we're not able to
-            // match the target fps.
-            // We will not sleep in this case.
-        }
+        // When rendering lags behind, frames are drawn as soon as they are ready.
+        const target_time = start_time + f.start_ns;
+        end_time = start_time + f.end_ns;
+        sleepUntil(target_time);
 
         const post_sleep_time = std.time.nanoTimestamp();
         // Count the time this frame stays on screen, so the first frame has a rate too.
-        const elapsed_seconds = @as(f32, @floatFromInt(post_sleep_time - start_time + frame_time_ns)) / 1e9;
-
+        const elapsed_seconds = @as(f32, @floatFromInt(post_sleep_time - start_time + f.end_ns - f.start_ns)) / 1e9;
         processed_frames += 1;
         t.stats.frame_count = processed_frames;
         t.stats.fps = @as(f32, @floatFromInt(processed_frames)) / elapsed_seconds;
         t.stats.frame_delay = @as(i64, @intCast(post_sleep_time - target_time));
 
-        const adjusted_data = if (args.auto_adjust)
-            try core.autoBrightnessContrast(allocator, f, 1.0)
-        else
-            f.data[0 .. f.width * f.height * f.channels];
-
-        const adjusted_img = core.Image{
-            .data = adjusted_data,
-            .width = f.width,
-            .height = f.height,
-            .channels = f.channels,
-        };
+        const img: core.Image = .{ .data = f.data, .width = f.width, .height = f.height, .channels = 3 };
+        const adjusted_data = if (args.auto_adjust) try core.autoBrightnessContrast(allocator, img, 1.0) else f.data;
         defer if (args.auto_adjust) allocator.free(adjusted_data);
 
-        const img_len = adjusted_img.height * adjusted_img.width * adjusted_img.channels;
-        const params = term.RenderParams{
-            .img = adjusted_img.data[0..img_len],
-            .width = adjusted_img.width,
-            .height = adjusted_img.height,
-            .channels = adjusted_img.channels,
+        try t.renderAsciiArt(.{
+            .img = adjusted_data,
+            .width = f.width,
+            .height = f.height,
+            .channels = 3,
             .color = args.color,
             .invert = args.invert_color,
-        };
-        try t.renderAsciiArt(params);
-        last_frame_time = curr_time;
+        });
     }
+    sleepUntil(end_time);
 
     const frame_count = t.stats.frame_count orelse {
         log.warn("no video frames were decoded", .{});
@@ -660,359 +1042,298 @@ pub fn processVideo(allocator: std.mem.Allocator, args: core.CoreParams) !void {
     std.debug.print("Total Time rendering: {d}ms\n", .{@divFloor((std.time.nanoTimestamp() - start_time), 1_000_000)});
 }
 
-fn producerTask(
-    allocator: std.mem.Allocator,
-    frame_buf: *FrameBuffer(core.Image),
-    input_ctx: *av.AVFormatContext,
-    stream_info: AVStream,
-    audio_stream_info: ?AVStream,
+fn sleepUntil(time: i128) void {
+    const remaining = time - std.time.nanoTimestamp();
+    if (remaining > 0) std.time.sleep(@intCast(remaining));
+}
+
+const Input = struct {
+    ctx: *av.AVFormatContext,
+    video: AVStream,
+    audio: ?AVStream = null,
     dec_ctx: *av.AVCodecContext,
-    op: ?OutputContext,
+};
+
+/// One frame period in the stream's time base.
+fn frameDuration(stream: *const av.AVStream) i64 {
+    return @max(av.av_rescale_q(1, invert(streamRate(stream)), stream.time_base), 1);
+}
+
+const Target = union(enum) {
+    file: *FileTarget,
+    terminal: TerminalTarget,
+
+    fn write(self: Target, rgb: *av.AVFrame, start: i64, end: i64) !void {
+        switch (self) {
+            .file => |file| try file.write(rgb, start, end),
+            .terminal => |terminal| try terminal.write(rgb, start, end),
+        }
+    }
+};
+
+const TerminalTarget = struct {
+    allocator: std.mem.Allocator,
+    frame_buf: *FrameBuffer(PlaybackFrame),
     view: term.TermSize,
-    args: core.CoreParams,
-) !void {
-    defer frame_buf.setFinished();
+    tick_tb: av.AVRational,
 
-    var total_frames: usize = undefined;
-    var progress: std.Progress.Node = undefined;
-    var root_node: std.Progress.Node = undefined;
-    var eta_node: std.Progress.Node = undefined;
-    if (args.output_type == core.OutputType.Video) {
-        total_frames = @intCast(getTotalFrames(input_ctx, stream_info));
-        progress = std.Progress.start(.{});
-        root_node = progress.start("Processing video", total_frames);
-        eta_node = progress.start("(time elapsed (s)/time remaining(s))", 100);
-    }
+    fn write(self: TerminalTarget, rgb: *av.AVFrame, start: i64, end: i64) !void {
+        const img = try packRgb(self.allocator, rgb);
+        defer self.allocator.free(img.data);
+        const resized = try core.resizeImage(self.allocator, img, self.view.w, self.view.h);
+        errdefer self.allocator.free(resized.data);
 
-    var packet = av.av_packet_alloc();
-    defer av.av_packet_free(&packet);
-
-    var frame = av.av_frame_alloc();
-    defer av.av_frame_free(&frame);
-
-    var rgb_frame = av.av_frame_alloc();
-    defer av.av_frame_free(&rgb_frame);
-
-    const input_pix_fmt = dec_ctx.*.pix_fmt;
-    if (builtin.mode == .Debug) {
-        log.debug("input_pix_fmt={s}", .{av.av_get_pix_fmt_name(input_pix_fmt)});
-    }
-
-    const output_pix_fmt = av.AV_PIX_FMT_RGB24;
-
-    rgb_frame.*.format = output_pix_fmt;
-    // Determine processing size. If writing output, honor args.scale so GIF and non-GIF paths match.
-    if (op != null and args.scale > 0 and args.scale != 1.0) {
-        const bs: usize = @intCast(args.block_size);
-        const base_w_usize: usize = @intCast(dec_ctx.*.width);
-        const base_h_usize: usize = @intCast(dec_ctx.*.height);
-        const scaled_w_usize: usize = @intFromFloat(@round(@as(f32, @floatFromInt(base_w_usize)) / args.scale));
-        const scaled_h_usize: usize = @intFromFloat(@round(@as(f32, @floatFromInt(base_h_usize)) / args.scale));
-        const aligned_w_usize: usize = @max((if (bs > 0) scaled_w_usize / bs * bs else scaled_w_usize), 1);
-        const aligned_h_usize: usize = @max((if (bs > 0) scaled_h_usize / bs * bs else scaled_h_usize), 1);
-        rgb_frame.*.width = @intCast(aligned_w_usize);
-        rgb_frame.*.height = @intCast(aligned_h_usize);
-    } else {
-        rgb_frame.*.width = @max(@divFloor(dec_ctx.*.width, args.block_size) * args.block_size, 1);
-        rgb_frame.*.height = @max(@divFloor(dec_ctx.*.height, args.block_size) * args.block_size, 1);
-    }
-    if (av.av_frame_get_buffer(rgb_frame, 0) < 0) {
-        return error.FailedToAllocFrameBuf;
-    }
-
-    const is_gif_output = isGifOutput(args);
-
-    var output_frame: ?*av.AVFrame = null;
-    if (op != null and !is_gif_output) {
-        const enc_ctx = op.?.enc_ctx;
-        output_frame = av.av_frame_alloc();
-        output_frame.?.*.format = enc_ctx.*.pix_fmt; // Use encoder's pixel format
-        output_frame.?.*.width = enc_ctx.*.width;
-        output_frame.?.*.height = enc_ctx.*.height;
-        if (av.av_frame_get_buffer(output_frame.?, 0) < 0) {
-            return error.FailedToAllocFrameBuf;
-        }
-    }
-    defer {
-        if (output_frame) |of| {
-            av.av_frame_free(@constCast(@ptrCast(&of)));
-        }
-    }
-
-    const sws_ctx = makeScaler(.{
-        .src_w = dec_ctx.width,
-        .src_h = dec_ctx.height,
-        .src_fmt = input_pix_fmt,
-        .dst_w = rgb_frame.*.width,
-        .dst_h = rgb_frame.*.height,
-        .dst_fmt = output_pix_fmt,
-    });
-    defer av.sws_freeContext(sws_ctx);
-
-    // Set color space and range
-    _ = av.sws_setColorspaceDetails(
-        sws_ctx,
-        av.sws_getCoefficients(av.SWS_CS_DEFAULT),
-        0,
-        av.sws_getCoefficients(av.SWS_CS_DEFAULT),
-        0,
-        0,
-        (1 << 16) - 1,
-        (1 << 16) - 1,
-    );
-
-    // Only create output scaler for non-GIF formats
-    var out_sws_ctx: ?*av.struct_SwsContext = null;
-    if (op != null and !is_gif_output) {
-        out_sws_ctx = makeScaler(.{
-            .src_w = rgb_frame.*.width,
-            .src_h = rgb_frame.*.height,
-            .src_fmt = @intCast(rgb_frame.*.format),
-            .dst_w = output_frame.?.*.width,
-            .dst_h = output_frame.?.*.height,
-            .dst_fmt = @intCast(output_frame.?.*.format),
+        const ns: av.AVRational = .{ .num = 1, .den = 1_000_000_000 };
+        try self.frame_buf.push(.{
+            .data = resized.data,
+            .width = resized.width,
+            .height = resized.height,
+            .start_ns = av.av_rescale_q(start, self.tick_tb, ns),
+            .end_ns = av.av_rescale_q(end, self.tick_tb, ns),
         });
     }
-    defer if (out_sws_ctx) |ctx| av.sws_freeContext(ctx);
+};
 
-    var gif_filter: ?GifFilter = null;
-    var gif_pts: i64 = 0; // running PTS in 1/100s for GIF
-    var gif_delay_ticks: i64 = 1; // default to 1 centisecond per frame
-    defer if (gif_filter) |*gf| gf.deinit();
-    if (op != null and is_gif_output) {
-        const enc_ctx = op.?.enc_ctx;
-        gif_filter = try GifFilter.init(
-            @intCast(rgb_frame.*.width),
-            @intCast(rgb_frame.*.height),
-            enc_ctx.width,
-            enc_ctx.height,
-        );
-        // Compute frame duration in encoder time_base units (1/100s)
-        // delay = max(floor(100 / fps), 1)
-        const fps_num: i64 = @intCast(if (enc_ctx.*.framerate.num != 0) enc_ctx.*.framerate.num else stream_info.stream.*.r_frame_rate.num);
-        const fps_den: i64 = @intCast(if (enc_ctx.*.framerate.den != 0) enc_ctx.*.framerate.den else stream_info.stream.*.r_frame_rate.den);
-        if (fps_num > 0) {
-            gif_delay_ticks = @max(@divFloor(100 * fps_den, fps_num), 1);
-        } else {
-            gif_delay_ticks = 5;
+const FileTarget = struct {
+    allocator: std.mem.Allocator,
+    args: core.CoreParams,
+    output: *const OutputContext,
+    tick_tb: av.AVRational,
+    /// Encode a picture once per tick instead of once with a longer duration.
+    repeat: bool,
+    /// The picture in the encoder's format, or a paletted one from the GIF filter.
+    frame: *av.AVFrame,
+    scaler: Scaler = .{},
+    gif: ?GifFilter = null,
+
+    fn deinit(self: *FileTarget) void {
+        if (self.gif) |*gif| gif.deinit();
+        self.scaler.deinit();
+        freeFrame(self.frame);
+    }
+
+    fn write(self: *FileTarget, rgb: *av.AVFrame, start: i64, end: i64) !void {
+        const enc_ctx = self.output.enc_ctx;
+        try convertFrameToAscii(self.allocator, rgb, self.args);
+
+        if (self.gif) |gif| {
+            rgb.pts = av.av_rescale_q(start, self.tick_tb, enc_ctx.time_base);
+            const delay = av.av_rescale_q(end, self.tick_tb, enc_ctx.time_base) - rgb.pts;
+            // The muxer times each frame by the next one, so only the last delay needs setting.
+            _ = av.av_opt_set_int(self.output.ctx.priv_data, "final_delay", std.math.clamp(delay, min_gif_delay, std.math.maxInt(u16)), 0);
+            try checkAv(av.av_buffersrc_write_frame(gif.src, rgb), error.FailedToFeedFilterGraph);
+            return self.encodeFiltered(gif);
+        }
+
+        try self.scaler.convert(rgb, self.frame);
+        self.frame.duration = if (self.repeat) 1 else end - start;
+        self.frame.pts = start;
+        while (self.frame.pts < end) : (self.frame.pts += self.frame.duration) {
+            try self.output.encode(self.frame);
         }
     }
 
-    var frame_count: usize = 0;
-    const start_time = std.time.milliTimestamp();
-    var last_update_time = start_time;
-    const update_interval: i64 = 1000;
-    while (av.av_read_frame(input_ctx, packet) >= 0) {
+    fn encodeFiltered(self: *FileTarget, gif: GifFilter) !void {
+        while (true) {
+            const ret = av.av_buffersink_get_frame(gif.sink, self.frame);
+            if (ret == averror_again or ret == averror_eof) return;
+            try checkAv(ret, error.FailedToFilterFrame);
+            defer av.av_frame_unref(self.frame);
+            self.frame.pts = av.av_rescale_q(self.frame.pts, av.av_buffersink_get_time_base(gif.sink), self.output.enc_ctx.time_base);
+            try self.output.encode(self.frame);
+        }
+    }
+
+    /// Drains the filter and the encoder once every frame is written.
+    fn flush(self: *FileTarget) !void {
+        if (self.gif) |gif| {
+            try checkAv(av.av_buffersrc_write_frame(gif.src, null), error.FailedToFeedFilterGraph);
+            try self.encodeFiltered(gif);
+        }
+        try self.output.encode(null);
+    }
+};
+
+/// Puts decoded frames on the output timeline. Each frame is held until the next one arrives,
+/// because only then is it known how long it lasts.
+const FramePacer = struct {
+    target: Target,
+    timeline: Timeline,
+    /// Frames that start sooner than this after the previous one are dropped.
+    min_ticks: i64,
+    rgb: *av.AVFrame,
+    scaler: Scaler = .{},
+    held: *av.AVFrame,
+    held_tick: ?i64 = null,
+    shown: usize = 0,
+
+    fn init(target: Target, size: Size, timeline: Timeline, min_ticks: i64) !FramePacer {
+        const rgb = try allocFrame();
+        errdefer freeFrame(rgb);
+        rgb.format = av.AV_PIX_FMT_RGB24;
+        rgb.width = size.w;
+        rgb.height = size.h;
+        rgb.color_range = av.AVCOL_RANGE_JPEG;
+        try checkAv(av.av_frame_get_buffer(rgb, 0), error.FailedToAllocFrameBuf);
+        return .{ .target = target, .timeline = timeline, .min_ticks = min_ticks, .rgb = rgb, .held = try allocFrame() };
+    }
+
+    fn deinit(self: *FramePacer) void {
+        self.scaler.deinit();
+        freeFrame(self.rgb);
+        freeFrame(self.held);
+    }
+
+    /// Takes over the frame's contents.
+    fn add(self: *FramePacer, frame: *av.AVFrame) !void {
+        const tick = self.timeline.tick(self.timeline.stamp(frame.best_effort_timestamp, frame.duration));
+        if (self.held_tick) |held_tick| {
+            if (tick - held_tick < self.min_ticks) return av.av_frame_unref(frame);
+            try self.show(held_tick, tick);
+        }
+        av.av_frame_unref(self.held);
+        av.av_frame_move_ref(self.held, frame);
+        self.held_tick = tick;
+    }
+
+    fn finish(self: *FramePacer) !void {
+        const held_tick = self.held_tick orelse return;
+        const end = self.timeline.endTick();
+        // When resampling, the last frame may start on the tick where the video ends.
+        if (end <= held_tick and self.shown > 0) return;
+        try self.show(held_tick, @max(end, held_tick + self.min_ticks));
+    }
+
+    fn show(self: *FramePacer, start: i64, end: i64) !void {
+        try self.scaler.convert(self.held, self.rgb);
+        try self.target.write(self.rgb, start, end);
+        self.shown += 1;
+    }
+};
+
+const ExportProgress = struct {
+    total_frames: usize,
+    done_frames: usize = 0,
+    start_ms: i64,
+    last_update_ms: i64,
+    root: std.Progress.Node,
+    frames: std.Progress.Node,
+    eta: std.Progress.Node,
+
+    fn init(input: Input) ExportProgress {
+        const total_frames = std.math.lossyCast(usize, getTotalFrames(input.ctx, input.video));
+        const root = std.Progress.start(.{});
+        const now = std.time.milliTimestamp();
+        return .{
+            .total_frames = total_frames,
+            .start_ms = now,
+            .last_update_ms = now,
+            .root = root,
+            .frames = root.start("Processing video", total_frames),
+            .eta = root.start("(time elapsed (s)/time remaining(s))", 100),
+        };
+    }
+
+    fn deinit(self: *ExportProgress) void {
+        self.eta.end();
+        self.frames.end();
+        self.root.end();
+    }
+
+    fn completeFrame(self: *ExportProgress) void {
+        self.done_frames += 1;
+        self.frames.completeOne();
+
+        const now = std.time.milliTimestamp();
+        if (now - self.last_update_ms < 1000) return;
+        self.last_update_ms = now;
+        const elapsed_seconds = @as(f64, @floatFromInt(now - self.start_ms)) / 1000.0;
+        self.eta.setCompletedItems(std.math.lossyCast(usize, elapsed_seconds));
+        self.eta.setEstimatedTotalItems(estimateRemainingSeconds(self.total_frames, self.done_frames, elapsed_seconds));
+    }
+};
+
+/// Decodes the whole input and hands every frame to the target.
+fn producerTask(input: Input, target: Target, size: Size, timeline: Timeline, min_ticks: i64) !void {
+    var progress: ?ExportProgress = if (target == .file) ExportProgress.init(input) else null;
+    defer if (progress) |*p| p.deinit();
+
+    var pacer = try FramePacer.init(target, size, timeline, min_ticks);
+    defer pacer.deinit();
+    const frame = try allocFrame();
+    defer freeFrame(frame);
+    var packet = av.av_packet_alloc() orelse return error.OutOfMemory;
+    defer av.av_packet_free(@ptrCast(&packet));
+
+    var read_ret: c_int = 0;
+    while (true) {
+        read_ret = av.av_read_frame(input.ctx, packet);
+        if (read_ret < 0) break;
         defer av.av_packet_unref(packet);
 
-        if (packet.*.stream_index == stream_info.index) {
-            if (av.avcodec_send_packet(dec_ctx, packet) < 0) {
-                continue;
-            }
-
-            while (av.avcodec_receive_frame(dec_ctx, frame) >= 0) {
-                _ = av.sws_scale(
-                    sws_ctx,
-                    &frame.*.data,
-                    &frame.*.linesize,
-                    0,
-                    frame.*.height,
-                    &rgb_frame.*.data,
-                    &rgb_frame.*.linesize,
-                );
-                frame_count += 1;
-                if (op) |output| {
-                    const enc_ctx = output.enc_ctx;
-                    try convertFrameToAscii(allocator, rgb_frame, args);
-                    if (is_gif_output and gif_filter != null) {
-                        // Feed ASCII-modified RGB24 frame into filtergraph
-                        // Note: format should already be RGB24 from above
-                        std.debug.assert(rgb_frame.*.format == av.AV_PIX_FMT_RGB24);
-                        // Set monotonically increasing PTS in centiseconds
-                        rgb_frame.*.pts = gif_pts;
-                        if (av.av_buffersrc_write_frame(gif_filter.?.src, rgb_frame) < 0) {
-                            return error.FailedToFeedFilterGraph;
-                        }
-                        var filt_frame = av.av_frame_alloc();
-                        defer av.av_frame_free(&filt_frame);
-                        while (av.av_buffersink_get_frame(gif_filter.?.sink, filt_frame) >= 0) {
-                            var enc_packet = av.av_packet_alloc();
-                            defer av.av_packet_free(&enc_packet);
-                            if (av.avcodec_send_frame(enc_ctx, filt_frame) >= 0) {
-                                while (av.avcodec_receive_packet(enc_ctx, enc_packet) >= 0) {
-                                    enc_packet.*.stream_index = 0;
-                                    enc_packet.*.pts = av.av_rescale_q(enc_packet.*.pts, enc_ctx.*.time_base, output.video_stream.*.time_base);
-                                    enc_packet.*.dts = av.av_rescale_q(enc_packet.*.dts, enc_ctx.*.time_base, output.video_stream.*.time_base);
-                                    enc_packet.*.duration = av.av_rescale_q(enc_packet.*.duration, enc_ctx.*.time_base, output.video_stream.*.time_base);
-                                    _ = av.av_interleaved_write_frame(output.ctx, enc_packet);
-                                }
-                            }
-                            av.av_frame_unref(filt_frame);
-                        }
-                        gif_pts += gif_delay_ticks;
-                    } else {
-                        // Non-GIF: scale to encoder format and encode
-                        const out_frame = output_frame.?;
-                        _ = av.sws_scale(
-                            out_sws_ctx.?,
-                            &rgb_frame.*.data,
-                            &rgb_frame.*.linesize,
-                            0,
-                            rgb_frame.*.height,
-                            &out_frame.*.data,
-                            &out_frame.*.linesize,
-                        );
-                        out_frame.*.pts = if (frame.*.pts != av.AV_NOPTS_VALUE) frame.*.pts else @intCast(frame_count - 1);
-                        var enc_packet = av.av_packet_alloc();
-                        defer av.av_packet_free(&enc_packet);
-                        if (av.avcodec_send_frame(enc_ctx, out_frame) >= 0) {
-                            while (av.avcodec_receive_packet(enc_ctx, enc_packet) >= 0) {
-                                enc_packet.*.stream_index = 0;
-                                enc_packet.*.pts = av.av_rescale_q(enc_packet.*.pts, enc_ctx.*.time_base, output.video_stream.*.time_base);
-                                enc_packet.*.dts = av.av_rescale_q(enc_packet.*.dts, enc_ctx.*.time_base, output.video_stream.*.time_base);
-                                enc_packet.*.duration = av.av_rescale_q(enc_packet.*.duration, enc_ctx.*.time_base, output.video_stream.*.time_base);
-                                _ = av.av_interleaved_write_frame(output.ctx, enc_packet);
-                            }
-                        }
-                    }
-                } else {
-                    const frame_size = @as(usize, @intCast(rgb_frame.*.width)) * @as(usize, @intCast(rgb_frame.*.height)) * 3;
-                    const frame_data = try allocator.alloc(u8, frame_size);
-                    defer allocator.free(frame_data);
-                    @memcpy(frame_data, rgb_frame.*.data[0][0..frame_size]);
-                    const f = core.Image{
-                        .data = frame_data,
-                        .width = @intCast(rgb_frame.*.width),
-                        .height = @intCast(rgb_frame.*.height),
-                        .channels = 3,
-                    };
-                    const resized_img = try core.resizeImage(allocator, f, view.w, view.h);
-                    frame_buf.push(resized_img) catch |err| {
-                        allocator.free(resized_img.data);
-                        // The consumer has stopped, so there is nothing left to do.
-                        if (err == error.Closed) return;
-                        return err;
-                    };
-                }
-                if (args.output_type == core.OutputType.Video) {
-                    root_node.completeOne();
-
-                    const current_time = std.time.milliTimestamp();
-                    if (current_time - last_update_time >= update_interval) {
-                        const elapsed_time = @as(f64, @floatFromInt(current_time - start_time)) / 1000.0;
-                        const frames_per_second = @as(f64, @floatFromInt(frame_count)) / elapsed_time;
-                        const estimated_total_time = @as(f64, @floatFromInt(total_frames)) / frames_per_second;
-                        const estimated_remaining_time = estimated_total_time - elapsed_time;
-
-                        eta_node.setCompletedItems(@as(usize, (@intFromFloat(elapsed_time))));
-                        eta_node.setEstimatedTotalItems(@intFromFloat(estimated_remaining_time));
-
-                        last_update_time = current_time;
-                    }
-                }
-            }
-        } else if (args.keep_audio and audio_stream_info != null and packet.*.stream_index == audio_stream_info.?.index) {
-            // Audio packet processing
-            const output = op.?;
-            packet.*.stream_index = output.audio_stream.?.index;
-            packet.*.pts = av.av_rescale_q(packet.*.pts, audio_stream_info.?.stream.time_base, output.audio_stream.?.time_base);
-            packet.*.dts = av.av_rescale_q(packet.*.dts, audio_stream_info.?.stream.time_base, output.audio_stream.?.time_base);
-            packet.*.duration = av.av_rescale_q(packet.*.duration, audio_stream_info.?.stream.time_base, output.audio_stream.?.time_base);
-
-            if (av.av_interleaved_write_frame(output.ctx, packet) < 0) {
-                return error.FailedToWriteAudioPacket;
-            }
+        if (packet.*.stream_index == input.video.index) {
+            try decodePacket(input.dec_ctx, packet, frame, &pacer, &progress);
+        } else if (input.audio) |audio| {
+            if (packet.*.stream_index == audio.index) try target.file.output.writeAudio(packet, audio.stream.time_base);
         }
     }
 
-    // Flush filters (for GIF) then encoder to ensure all delayed frames are written
-    if (op) |output| {
-        const enc_ctx = output.enc_ctx;
-        if (is_gif_output and gif_filter != null) {
-            _ = av.av_buffersrc_add_frame_flags(gif_filter.?.src, null, 0);
-            var filt_frame = av.av_frame_alloc();
-            defer av.av_frame_free(&filt_frame);
-            while (av.av_buffersink_get_frame(gif_filter.?.sink, filt_frame) >= 0) {
-                var pkt2 = av.av_packet_alloc();
-                defer av.av_packet_free(&pkt2);
-                if (av.avcodec_send_frame(enc_ctx, filt_frame) >= 0) {
-                    while (av.avcodec_receive_packet(enc_ctx, pkt2) >= 0) {
-                        pkt2.*.stream_index = 0;
-                        pkt2.*.pts = av.av_rescale_q(pkt2.*.pts, enc_ctx.*.time_base, output.video_stream.*.time_base);
-                        pkt2.*.dts = av.av_rescale_q(pkt2.*.dts, enc_ctx.*.time_base, output.video_stream.*.time_base);
-                        pkt2.*.duration = av.av_rescale_q(pkt2.*.duration, enc_ctx.*.time_base, output.video_stream.*.time_base);
-                        _ = av.av_interleaved_write_frame(output.ctx, pkt2);
-                    }
-                }
-                av.av_frame_unref(filt_frame);
-            }
-        }
+    // Decoders hold frames back for reordering until they are told the stream is over.
+    try decodePacket(input.dec_ctx, null, frame, &pacer, &progress);
+    try pacer.finish();
 
-        var flush_pkt = av.av_packet_alloc();
-        defer av.av_packet_free(&flush_pkt);
-        _ = av.avcodec_send_frame(enc_ctx, null);
-        while (av.avcodec_receive_packet(enc_ctx, flush_pkt) >= 0) {
-            flush_pkt.*.stream_index = 0;
-            flush_pkt.*.pts = av.av_rescale_q(
-                flush_pkt.*.pts,
-                enc_ctx.*.time_base,
-                output.video_stream.*.time_base,
-            );
-            flush_pkt.*.dts = av.av_rescale_q(
-                flush_pkt.*.dts,
-                enc_ctx.*.time_base,
-                output.video_stream.*.time_base,
-            );
-            flush_pkt.*.duration = av.av_rescale_q(
-                flush_pkt.*.duration,
-                enc_ctx.*.time_base,
-                output.video_stream.*.time_base,
-            );
-            _ = av.av_interleaved_write_frame(output.ctx, flush_pkt);
-        }
+    if (read_ret != averror_eof) try checkAv(read_ret, error.FailedToReadInput);
+    if (target == .file and pacer.shown == 0) {
+        log.err("no video frames were decoded", .{});
+        return error.NoFramesDecoded;
+    }
+}
+
+/// Decodes one packet, or drains the decoder when it is null. Corrupt data is skipped.
+fn decodePacket(
+    dec_ctx: *av.AVCodecContext,
+    packet: ?*av.AVPacket,
+    frame: *av.AVFrame,
+    pacer: *FramePacer,
+    progress: *?ExportProgress,
+) !void {
+    const send_ret = av.avcodec_send_packet(dec_ctx, packet);
+    if (send_ret != averror_invalid_data) try checkAv(send_ret, error.FailedToDecodeFrame);
+
+    while (true) {
+        const ret = av.avcodec_receive_frame(dec_ctx, frame);
+        if (ret == averror_again or ret == averror_eof) return;
+        if (ret == averror_invalid_data) continue;
+        try checkAv(ret, error.FailedToDecodeFrame);
+
+        try pacer.add(frame);
+        if (progress.*) |*p| p.completeFrame();
     }
 }
 
 fn convertFrameToAscii(allocator: std.mem.Allocator, frame: *av.AVFrame, args: core.CoreParams) !void {
-    const img = core.Image{
-        .data = frame.data[0][0 .. @as(usize, @intCast(frame.linesize[0])) * @as(usize, @intCast(frame.height))],
-        .width = @intCast(frame.width),
-        .height = @intCast(frame.height),
-        .channels = 3,
-    };
+    const img = try packRgb(allocator, frame);
+    defer allocator.free(img.data);
 
-    const expected_size = img.width * img.height * img.channels;
-    const adjusted_data = if (args.auto_adjust)
-        try core.autoBrightnessContrast(allocator, img, 1.0)
-    else
-        try allocator.dupe(u8, @as([*]u8, @ptrCast(img.data))[0..expected_size]);
-
-    const adjusted_img = core.Image{
-        .data = adjusted_data,
-        .width = img.width,
-        .height = img.height,
-        .channels = img.channels,
-    };
+    const adjusted_data = if (args.auto_adjust) try core.autoBrightnessContrast(allocator, img, 1.0) else img.data;
     defer if (args.auto_adjust) allocator.free(adjusted_data);
+    const adjusted_img: core.Image = .{ .data = adjusted_data, .width = img.width, .height = img.height, .channels = 3 };
 
-    const edge_result = try core.detectEdges(allocator, adjusted_img, args.detect_edges, args.sigma1, args.sigma2);
+    const edges = try core.detectEdges(allocator, adjusted_img, args.detect_edges, args.sigma1, args.sigma2);
+    defer if (edges) |e| {
+        allocator.free(e.grayscale);
+        allocator.free(e.magnitude);
+        allocator.free(e.direction);
+    };
 
     const ascii_img = if (args.render == .Pixels)
         try core.generatePixelDither(allocator, adjusted_img, args)
     else
-        try core.generateAsciiArt(allocator, adjusted_img, edge_result, args);
+        try core.generateAsciiArt(allocator, adjusted_img, edges, args);
+    defer allocator.free(ascii_img);
 
-    // Copy ascii art back to frame
-    const out_w = (adjusted_img.width / args.block_size) * args.block_size;
-    const out_h = (adjusted_img.height / args.block_size) * args.block_size;
-    const frame_linesize = @as(usize, @intCast(frame.linesize[0]));
-
-    for (0..out_h) |y| {
-        const src_start = y * out_w * 3;
-        const dst_start = y * frame_linesize;
-        const row_size = @min(out_w * 3, frame_linesize);
-        @memcpy(frame.data[0][dst_start..][0..row_size], ascii_img[src_start..][0..row_size]);
-    }
+    const row_len = img.width * 3;
+    copyRows(frameBytes(frame), @intCast(frame.linesize[0]), ascii_img, row_len, row_len, img.height);
 }
 
 fn getTotalFrames(fmt_ctx: *av.AVFormatContext, stream_info: AVStream) i64 {
@@ -1200,4 +1521,94 @@ test "frame rate - buffer capacity stays within bounds" {
     try std.testing.expectEqual(@as(usize, 1), bufferCapacity(0.25));
     try std.testing.expectEqual(@as(usize, 60), bufferCapacity(30));
     try std.testing.expectEqual(@as(usize, max_buffered_frames), bufferCapacity(1e30));
+}
+
+test "export size - scaling keeps whole blocks" {
+    const src: Size = .{ .w = 640, .h = 360 };
+    try std.testing.expectEqual(Size{ .w = 640, .h = 360 }, try src.forRendering(1, 8));
+    try std.testing.expectEqual(Size{ .w = 320, .h = 176 }, try src.forRendering(2, 8));
+    try std.testing.expectEqual(Size{ .w = 1280, .h = 720 }, try src.forRendering(0.5, 8));
+    try std.testing.expectEqual(Size{ .w = 848, .h = 480 }, try (Size{ .w = 854, .h = 480 }).forRendering(1, 8));
+}
+
+test "export size - unusable scales and blocks are rejected" {
+    const src: Size = .{ .w = 640, .h = 360 };
+    try std.testing.expectError(error.InvalidBlockSize, src.forRendering(1, 0));
+    for ([_]f32{ 0, -1, std.math.nan(f32), std.math.inf(f32) }) |scale| {
+        try std.testing.expectError(error.InvalidScale, src.forRendering(scale, 8));
+    }
+    try std.testing.expectError(error.OutputTooLarge, src.forRendering(0.0001, 8));
+    try std.testing.expectError(error.OutputTooLarge, src.forRendering(std.math.floatMin(f32), 8));
+    try std.testing.expectError(error.OutputTooSmall, src.forRendering(1000, 8));
+}
+
+test "export size - subsampled formats get even dimensions" {
+    const odd: Size = .{ .w = 321, .h = 241 };
+    const rendered: Size = .{ .w = 105, .h = 75 };
+    try std.testing.expectEqual(Size{ .w = 320, .h = 240 }, try odd.forEncoding(rendered, 1, true));
+    try std.testing.expectEqual(odd, try odd.forEncoding(rendered, 1, false));
+    try std.testing.expectEqual(Size{ .w = 104, .h = 74 }, try odd.forEncoding(rendered, 3, true));
+    try std.testing.expectError(error.OutputTooSmall, odd.forEncoding(.{ .w = 1, .h = 75 }, 300, true));
+}
+
+test "copyRows - removes and restores row padding" {
+    const padded = [_]u8{ 1, 2, 3, 0, 4, 5, 6, 0 };
+    var tight: [6]u8 = undefined;
+    copyRows(&tight, 3, &padded, 4, 3, 2);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6 }, &tight);
+
+    var restored = [_]u8{0} ** 8;
+    copyRows(&restored, 4, &tight, 3, 3, 2);
+    try std.testing.expectEqualSlices(u8, &padded, &restored);
+}
+
+test "gif extension - ignores case" {
+    for ([_][]const u8{ "a.gif", "a.GIF", "dir.x/a.Gif" }) |path| try std.testing.expect(hasGifExtension(path));
+    for ([_][]const u8{ "a.mp4", "gif", "a.gif.mp4", "" }) |path| try std.testing.expect(!hasGifExtension(path));
+}
+
+test "remaining time - never negative" {
+    try std.testing.expectEqual(@as(usize, 0), estimateRemainingSeconds(5, 240, 8));
+    try std.testing.expectEqual(@as(usize, 0), estimateRemainingSeconds(100, 0, 1));
+    try std.testing.expectEqual(@as(usize, 30), estimateRemainingSeconds(400, 100, 10));
+}
+
+test "frame rate - converts to a whole fraction" {
+    try std.testing.expectEqual(av.AVRational{ .num = 10, .den = 1 }, rateToRational(10).?);
+    try std.testing.expectEqual(av.AVRational{ .num = 2997, .den = 100 }, rateToRational(@as(f32, 29.97)).?);
+    try std.testing.expectEqual(av.AVRational{ .num = 1, .den = 1000 }, rateToRational(1e-9).?);
+    try std.testing.expect(rateToRational(1e30) == null);
+
+    var stream = std.mem.zeroes(av.AVStream);
+    stream.r_frame_rate = .{ .num = 0, .den = 1 };
+    stream.avg_frame_rate = .{ .num = 30000, .den = 1001 };
+    try std.testing.expectEqual(av.AVRational{ .num = 30000, .den = 1001 }, streamRate(&stream));
+}
+
+fn testTimeline(src_den: c_int, out_den: c_int, frame_duration: i64) Timeline {
+    return .{
+        .src_tb = .{ .num = 1, .den = src_den },
+        .out_tb = .{ .num = 1, .den = out_den },
+        .frame_duration = frame_duration,
+        .start_at_zero = true,
+    };
+}
+
+test "Timeline - missing, repeated and spliced timestamps advance by one frame" {
+    var timeline = testTimeline(1000, 1000, 40);
+    timeline.max_gap = 10_000;
+    try std.testing.expectEqual(@as(i64, 500), timeline.stamp(500, 0));
+    try std.testing.expectEqual(@as(i64, 540), timeline.stamp(av.AV_NOPTS_VALUE, 0));
+    try std.testing.expectEqual(@as(i64, 580), timeline.stamp(540, 0));
+    try std.testing.expectEqual(@as(i64, 700), timeline.stamp(700, 90));
+    try std.testing.expectEqual(@as(i64, 790), timeline.stamp(90_000_000, 0));
+    try std.testing.expectEqual(@as(i64, 330), timeline.endTick());
+}
+
+test "Timeline - centiseconds do not drift" {
+    var timeline = testTimeline(60, 100, 1);
+    var last: i64 = 0;
+    for (0..120) |i| last = timeline.tick(timeline.stamp(@intCast(i), 1));
+    try std.testing.expectEqual(@as(i64, 198), last);
+    try std.testing.expectEqual(@as(i64, 200), timeline.endTick());
 }
