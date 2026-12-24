@@ -57,6 +57,9 @@ jobs:
         shell: bash
         run: |
           flags=(-Dav=${{ matrix.av }} -Doptimize=ReleaseSafe)
+          if [[ "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]]; then
+            flags+=(-Dtarget=aarch64-macos -Dcpu=baseline)
+          fi
           zig build "${flags[@]}"
           zig build check "${flags[@]}"
           zig build test "${flags[@]}" --summary all
@@ -68,3 +71,10 @@ jobs:
           ./zig-out/bin/glyph -i test_img.png -o smoke.png
           test -s smoke.png
           ./zig-out/bin/rain --help
+
+      - name: Diagnose macOS startup failures
+        if: failure() && runner.os == 'macOS' && hashFiles('zig-out/bin/glyph') != ''
+        run: |
+          file zig-out/bin/glyph
+          codesign --verify --verbose=4 zig-out/bin/glyph || true
+          lldb --batch -o run -k bt -k 'image list' -- ./zig-out/bin/glyph --version

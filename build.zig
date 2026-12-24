@@ -37,7 +37,11 @@ pub fn build(b: *std.Build) !void {
                 av_module.?.linkFramework(framework, .{});
             },
             .linux => av_module.?.linkSystemLibrary("va", .{}),
-            .windows => av_module.?.linkSystemLibrary("ws2_32", .{}),
+            .windows => {
+                av_module.?.linkSystemLibrary("ws2_32", .{});
+                const x264 = ffmpeg_dep.builder.dependency("libx264", .{ .target = target, .optimize = optimize });
+                x264.artifact("x264").addCSourceFile(.{ .file = x264.path("common/win32thread.c") });
+            },
             else => {},
         }
     }
