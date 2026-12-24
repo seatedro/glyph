@@ -1,5 +1,5 @@
 const std = @import("std");
-const clap = @import("clap");
+const args = @import("args");
 const termmod = @import("libglyphterm");
 
 const CSI = "\x1b[";
@@ -126,34 +126,52 @@ fn colorSgrCode(name: []const u8) []const u8 {
     return CSI ++ "37m"; // white default
 }
 
+const Options = struct {
+    help: bool = false,
+    @"rain-color": []const u8 = "cyan",
+    @"lightning-color": []const u8 = "yellow",
+    mode: enum { rain, snow, storm } = .rain,
+};
+
+const flags: args.Flags(Options) = .{
+    .help = .{ .short = 'h', .help = "Show help and exit" },
+    .@"rain-color" = .{ .help = "Rain color name (default: cyan)" },
+    .@"lightning-color" = .{ .help = "Lightning color name (default: yellow)" },
+    .mode = .{ .help = "Weather mode: rain, snow, storm (default: rain)" },
+};
+
+const usage = "Usage: rain [options]\n\n" ++ args.help(Options, flags);
+
+fn failUsage(diag: args.Diagnostic, err: args.Error) noreturn {
+    const stderr = std.io.getStdErr().writer();
+    stderr.writeAll("Error: ") catch {};
+    diag.write(err, stderr) catch {};
+    stderr.writeAll("\nRun 'rain --help' for usage.\n") catch {};
+    std.process.exit(1);
+}
+
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    const params = comptime clap.parseParamsComptime(
-        \\-h, --help                   Show help and exit
-        \\    --rain-color <str>       Rain color name (default: cyan)
-        \\    --lightning-color <str>  Lightning color name (default: yellow)
-        \\    --mode <str>             Weather mode: rain, snow, storm (default: rain)
-    );
-    var diag = clap.Diagnostic{};
-    const res = clap.parse(clap.Help, &params, clap.parsers.default, .{
-        .allocator = allocator,
-        .diagnostic = &diag,
-    }) catch |err| {
-        diag.report(std.io.getStdErr().writer(), err) catch {};
-        return err;
-    };
-    defer res.deinit();
-    if (res.args.help != 0) {
-        try clap.help(std.io.getStdOut().writer(), clap.Help, &params, .{});
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const process_args = try std.process.argsAlloc(arena.allocator());
+    const argv = try arena.allocator().alloc([]const u8, process_args.len - 1);
+    for (argv, process_args[1..]) |*arg, process_arg| arg.* = process_arg;
+
+    var diag: args.Diagnostic = .{};
+    const parsed = args.parse(Options, flags, argv, &diag) catch |err| failUsage(diag, err);
+    if (parsed.rest.len > 0) failUsage(.{ .value = parsed.rest[0] }, error.UnexpectedArgument);
+    const options = parsed.options;
+    if (options.help) {
+        try std.io.getStdOut().writer().writeAll(usage);
         return;
     }
 
-    const rain_color = if (res.args.@"rain-color") |c| c else "cyan";
-    const bolt_color = if (res.args.@"lightning-color") |c| c else "yellow";
-    const mode = if (res.args.mode) |m| m else "rain";
+    const rain_color = options.@"rain-color";
+    const bolt_color = options.@"lightning-color";
 
     const stdout = std.io.getStdOut().writer();
     try stdout.writeAll(ALT_BUF_ENABLE ++ HIDE_CURSOR ++ CLEAR_SCREEN ++ HOME_CURSOR);
@@ -169,9 +187,9 @@ pub fn main() !void {
         bolts.deinit();
     }
 
-    const precip_chars = if (std.mem.eql(u8, mode, "snow")) "*." else if (std.mem.eql(u8, mode, "storm")) "|.`" else "|.`";
-    const is_thunderstorm = std.mem.eql(u8, mode, "storm");
-    const is_snow = std.mem.eql(u8, mode, "snow");
+    const is_thunderstorm = options.mode == .storm;
+    const is_snow = options.mode == .snow;
+    const precip_chars = if (is_snow) "*." else "|.`";
 
     const rng = std.crypto.random;
     var last_frame_ns: u64 = @intCast(std.time.nanoTimestamp());
