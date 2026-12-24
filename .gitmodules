@@ -1,6 +1,6 @@
 [submodule "vendor/ffmpeg"]
 	path = vendor/ffmpeg
-	url = git@github.com:seatedro/ffmpeg.git
+	url = https://github.com/seatedro/ffmpeg.git
 	branch = main
 [submodule "vendor/nv-codec-headers"]
 	path = vendor/nv-codec-headers

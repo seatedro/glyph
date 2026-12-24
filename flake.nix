@@ -1,9 +1,8 @@
-# flake needed to make glyph run on nixOS
 {
   inputs = {
+    self.submodules = true;
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
-    zig-overlay.url = "github:mitchellh/zig-overlay";
   };
 
   outputs =
@@ -11,39 +10,29 @@
       self,
       nixpkgs,
       flake-utils,
-      zig-overlay,
     }:
     flake-utils.lib.eachDefaultSystem (
       system:
       let
-        pkgs = import nixpkgs {
-          inherit system;
-          overlays = [ zig-overlay.overlays.default ];
-          config = {
-            allowUnfree = true;
-          };
-        };
-
-        zig = pkgs.zigpkgs."0.14.1";
-
-        # FFmpeg dependencies - only on Linux
-        ffmpegDeps = pkgs.lib.optionals pkgs.stdenv.isLinux [
-          # VAAPI support
-          pkgs.libva
-          pkgs.libva-utils
-          pkgs.libdrm
-
-          # NVENC support
-          pkgs.cudatoolkit
-          pkgs.cudaPackages.cuda_cudart
-          pkgs.nv-codec-headers
-        ];
+        pkgs = nixpkgs.legacyPackages.${system};
+        zig = pkgs.zig_0_14;
+        ffmpegDeps = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.libva ];
+        deps = pkgs.runCommand "glyph-zig-deps" {
+          nativeBuildInputs = [ zig pkgs.cacert ];
+          outputHashMode = "recursive";
+          outputHash = "sha256-ZW8qBm+KU57kdZ0flAO0bzM7hvB+Ul1bvvSYrspzVbQ=";
+        } ''
+          export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig"
+          export ZIG_LOCAL_CACHE_DIR="$TMPDIR/local"
+          cd ${self}
+          zig build --fetch
+          cp -r "$ZIG_GLOBAL_CACHE_DIR/p" "$out"
+        '';
 
         glyph = pkgs.stdenv.mkDerivation {
           pname = "glyph";
-          version = "1.1.0";
-
-          src = self; # root of this flake
+          version = builtins.head (builtins.match ''.*[.]version = "([^"]+)",.*'' (builtins.readFile ./build.zig.zon));
+          src = self;
 
           nativeBuildInputs = [
             zig
@@ -54,15 +43,17 @@
           buildInputs = ffmpegDeps;
 
           buildPhase = ''
-            zig build
+            export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig"
+            zig build -j"$NIX_BUILD_CORES" -Doptimize=ReleaseFast --system ${deps} \
+              ${pkgs.lib.optionalString pkgs.stdenv.isLinux "--search-prefix ${pkgs.libva.dev} --search-prefix ${pkgs.libva.out}"}
           '';
 
           installPhase = ''
             mkdir -p $out/bin
             cp zig-out/bin/glyph $out/bin/
 
-            wrapProgram $out/bin/glyph \
-              --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath ffmpegDeps}"
+          '' + pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+            wrapProgram $out/bin/glyph --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath ffmpegDeps}"
           '';
         };
       in
@@ -71,15 +62,8 @@
 
         devShells.default = pkgs.mkShell {
           inputsFrom = [ glyph ];
-          packages = ffmpegDeps;
-
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath ffmpegDeps;
-
-          # Additional environment variables from vendor/ffmpeg/shell.nix (Linux only)
-          PKG_CONFIG_PATH = pkgs.lib.optionalString pkgs.stdenv.isLinux "${pkgs.libva.dev}/lib/pkgconfig:${pkgs.libdrm.dev}/lib/pkgconfig:${pkgs.nv-codec-headers}/lib/pkgconfig";
-          C_INCLUDE_PATH = pkgs.lib.optionalString pkgs.stdenv.isLinux "${pkgs.libva.dev}/include:${pkgs.libdrm.dev}/include:${pkgs.cudatoolkit}/include:${pkgs.nv-codec-headers}/include";
-          CUDA_PATH = pkgs.lib.optionalString pkgs.stdenv.isLinux "${pkgs.cudatoolkit}";
-          CUDA_ROOT = pkgs.lib.optionalString pkgs.stdenv.isLinux "${pkgs.cudatoolkit}";
+          C_INCLUDE_PATH = pkgs.lib.optionalString pkgs.stdenv.isLinux "${pkgs.libva.dev}/include";
         };
       }
     );
