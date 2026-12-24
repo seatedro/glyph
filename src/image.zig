@@ -9,14 +9,24 @@ const rescale = @import("libglyphrescale");
 // IMAGE PROCESSING FUNCTIONS
 // -----------------------
 
+/// Largest response body accepted from a URL, after decompression.
+const max_download_size = 256 * 1024 * 1024;
+
+/// Largest width * height `scaleImage` will produce.
+const max_scaled_pixels = 1 << 28;
+
+const jpeg_quality = 90;
+
 pub fn downloadImage(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
     var client = std.http.Client{ .allocator = allocator };
     defer client.deinit();
 
-    const uri = try std.Uri.parse(url);
+    var uri = try std.Uri.parse(url);
+    // Schemes are case-insensitive, but std.http only knows the lowercase names
+    uri.scheme = if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) "https" else "http";
 
-    var buf: [4096]u8 = undefined;
-    var req = try client.open(.GET, uri, .{ .server_header_buffer = &buf });
+    var header_buf: [16 * 1024]u8 = undefined;
+    var req = try client.open(.GET, uri, .{ .server_header_buffer = &header_buf });
     defer req.deinit();
 
     try req.send();
@@ -28,81 +38,63 @@ pub fn downloadImage(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
         return error.HttpRequestFailed;
     }
 
-    const content_len = req.response.content_length orelse return error.NoContentLength;
-    const body = try allocator.alloc(u8, content_len);
+    const content_len = req.response.content_length;
+    if (content_len != null and content_len.? > max_download_size) return error.DownloadTooLarge;
+
+    // The body is decompressed as it is read, so Content-Length is not its size
+    const body = req.reader().readAllAlloc(allocator, max_download_size) catch |err| switch (err) {
+        error.StreamTooLong => return error.DownloadTooLarge,
+        else => return err,
+    };
     errdefer allocator.free(body);
 
-    const bytes_read = try req.readAll(body);
-    if (bytes_read != content_len) {
-        return error.IncompleteRead;
+    // std ends the body quietly if the connection drops, so check it arrived whole.
+    // The decompressors already fail on truncated input.
+    if (req.response.compression == .none) {
+        const complete = switch (req.response.transfer_encoding) {
+            .chunked => req.response.parser.state == .finished,
+            .none => content_len == null or body.len == content_len.?,
+        };
+        if (!complete) return error.IncompleteRead;
     }
 
     return body;
 }
 
 pub fn loadImage(allocator: std.mem.Allocator, path: []const u8) !core.Image {
-    const is_url = std.mem.startsWith(u8, path, "http://") or std.mem.startsWith(u8, path, "https://");
+    const is_url = std.ascii.startsWithIgnoreCase(path, "http://") or std.ascii.startsWithIgnoreCase(path, "https://");
 
-    var image_data: []u8 = undefined;
-    defer if (is_url) allocator.free(image_data);
+    const file_data = if (is_url)
+        try downloadImage(allocator, path)
+    else
+        try std.fs.cwd().readFileAlloc(allocator, path, std.math.maxInt(c_int));
+    defer allocator.free(file_data);
 
-    if (is_url) {
-        image_data = try downloadImage(allocator, path);
-    }
-
+    // Everything downstream reads RGB, so have stb convert grayscale and drop alpha
+    const channels = 3;
     var w: c_int = undefined;
     var h: c_int = undefined;
-    var chan: c_int = undefined;
-    const data = if (is_url)
-        stb.stbi_load_from_memory(image_data.ptr, @intCast(image_data.len), &w, &h, &chan, 0)
-    else
-        stb.stbi_load(path.ptr, &w, &h, &chan, 0);
+    const data = stb.stbi_load_from_memory(file_data.ptr, @intCast(file_data.len), &w, &h, null, channels);
 
-    if (@intFromPtr(data) == 0) {
+    if (data == null) {
         std.debug.print("Error loading image: {s}\n", .{path});
         return error.ImageLoadFailed;
     }
-
     defer stb.stbi_image_free(data);
 
-    if (w <= 0 or h <= 0 or chan <= 0) {
-        std.debug.print("Invalid image dimensions: w={d}, h={d}, chan={d}\n", .{ w, h, chan });
+    if (w <= 0 or h <= 0) {
+        std.debug.print("Invalid image dimensions: w={d}, h={d}\n", .{ w, h });
         return error.InvalidImageDimensions;
     }
 
-    const total_pixels = @as(usize, @intCast(w)) * @as(usize, @intCast(h));
-    const pixel_size = @as(usize, @intCast(chan));
-    const buffer_size = total_pixels * (if (chan == 4) @as(usize, 3) else pixel_size);
-
-    var rgb_data = try allocator.alloc(u8, buffer_size);
-    errdefer allocator.free(rgb_data);
-
-    // If image has 4 channels (RGBA), strip the alpha channel for consistency
-    if (chan == 4) {
-        var i: usize = 0;
-        var j: usize = 0;
-        while (i < total_pixels * 4) : (i += 4) {
-            rgb_data[j] = data[i]; // R
-            rgb_data[j + 1] = data[i + 1]; // G
-            rgb_data[j + 2] = data[i + 2]; // B
-            j += 3;
-        }
-
-        return core.Image{
-            .data = rgb_data,
-            .width = @intCast(w),
-            .height = @intCast(h),
-            .channels = 3,
-        };
-    }
-
-    @memcpy(rgb_data, data[0 .. total_pixels * @as(usize, @intCast(chan))]);
+    const width: usize = @intCast(w);
+    const height: usize = @intCast(h);
 
     return core.Image{
-        .data = rgb_data,
-        .width = @intCast(w),
-        .height = @intCast(h),
-        .channels = @intCast(chan),
+        .data = try allocator.dupe(u8, data[0 .. width * height * channels]),
+        .width = width,
+        .height = height,
+        .channels = channels,
     };
 }
 
@@ -112,25 +104,26 @@ pub fn loadAndScaleImage(allocator: std.mem.Allocator, args: core.CoreParams) !c
         return err;
     };
 
-    if (args.scale != 1.0 and args.scale > 0.0) {
-        defer allocator.free(original_img.data);
-        return scaleImage(allocator, original_img, args.scale);
-    } else {
-        return original_img;
-    }
+    if (args.scale == 1.0) return original_img;
+
+    defer allocator.free(original_img.data);
+    return scaleImage(allocator, original_img, args.scale);
 }
 
 pub fn scaleImage(allocator: std.mem.Allocator, img: core.Image, scale: f32) !core.Image {
-    var img_w = @as(usize, @intFromFloat(@round(@as(f32, @floatFromInt(img.width)) / scale)));
-    var img_h = @as(usize, @intFromFloat(@round(@as(f32, @floatFromInt(img.height)) / scale)));
+    if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidScale;
 
-    img_w = @max(img_w, 1);
-    img_h = @max(img_h, 1);
+    const scaled_w = @max(@round(@as(f64, @floatFromInt(img.width)) / scale), 1);
+    const scaled_h = @max(@round(@as(f64, @floatFromInt(img.height)) / scale), 1);
+    if (scaled_w * scaled_h > max_scaled_pixels) return error.ScaledImageTooLarge;
+
+    const img_w: usize = @intFromFloat(scaled_w);
+    const img_h: usize = @intFromFloat(scaled_h);
 
     if (img.channels == 4) {
         const total_pixels = img.width * img.height;
         var rgb_data = try allocator.alloc(u8, total_pixels * 3);
-        errdefer allocator.free(rgb_data);
+        defer allocator.free(rgb_data);
 
         var i: usize = 0;
         var j: usize = 0;
@@ -148,7 +141,7 @@ pub fn scaleImage(allocator: std.mem.Allocator, img: core.Image, scale: f32) !co
             .channels = 3,
         };
 
-        const result = try rescale.resizeImage(
+        return rescale.resizeImage(
             core.Image,
             allocator,
             rgb_img,
@@ -156,11 +149,6 @@ pub fn scaleImage(allocator: std.mem.Allocator, img: core.Image, scale: f32) !co
             img_h,
             rescale.FilterType.Lanczos3,
         );
-
-        // Free the temporary RGB buffer
-        allocator.free(rgb_data);
-
-        return result;
     }
 
     return rescale.resizeImage(
@@ -186,6 +174,7 @@ pub fn generateAsciiTxt(
     out_h = @max(out_h, 1);
 
     var ascii_text = std.ArrayList(u8).init(allocator);
+    errdefer ascii_text.deinit();
 
     var y: usize = 0;
     while (y < out_h) : (y += args.block_size) {
@@ -201,14 +190,77 @@ pub fn generateAsciiTxt(
     return ascii_text.toOwnedSlice();
 }
 
-fn saveOutputTxt(ascii_text: []const u8, args: core.CoreParams) !void {
-    const file = try std.fs.cwd().createFile(args.output.?, .{});
-    defer file.close();
+pub const ImageFormat = enum {
+    png,
+    jpg,
+    bmp,
+    tga,
 
-    try file.writeAll(ascii_text);
+    /// Paths without an extension default to PNG.
+    pub fn fromPath(path: []const u8) !ImageFormat {
+        const extensions = std.StaticStringMapWithEql(ImageFormat, std.ascii.eqlIgnoreCase).initComptime(.{
+            .{ "", .png },
+            .{ ".png", .png },
+            .{ ".jpg", .jpg },
+            .{ ".jpeg", .jpg },
+            .{ ".bmp", .bmp },
+            .{ ".tga", .tga },
+        });
+        return extensions.get(std.fs.path.extension(path)) orelse error.UnsupportedImageFormat;
+    }
+};
+
+/// Encodes tightly packed RGB pixels. Caller owns the returned bytes.
+pub fn encodeImage(
+    allocator: std.mem.Allocator,
+    format: ImageFormat,
+    rgb: []const u8,
+    width: usize,
+    height: usize,
+) ![]u8 {
+    // JPEG and TGA store dimensions as 16 bits, and stb sizes its buffers with a C int
+    const max_side: usize = switch (format) {
+        .jpg, .tga => std.math.maxInt(u16),
+        .png, .bmp => std.math.maxInt(c_int) / 4,
+    };
+    if (width > max_side or height > max_side or (width * 3 + 4) * height > std.math.maxInt(c_int) - 64) {
+        return error.ImageTooLarge;
+    }
+
+    const Sink = struct {
+        bytes: std.ArrayList(u8),
+        failed: bool = false,
+
+        fn write(context: ?*anyopaque, data: ?*anyopaque, size: c_int) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            const chunk = @as([*]const u8, @ptrCast(data.?))[0..@intCast(size)];
+            self.bytes.appendSlice(chunk) catch {
+                self.failed = true;
+            };
+        }
+    };
+    var sink = Sink{ .bytes = std.ArrayList(u8).init(allocator) };
+    errdefer sink.bytes.deinit();
+
+    const w: c_int = @intCast(width);
+    const h: c_int = @intCast(height);
+    const result = switch (format) {
+        .png => stb.stbi_write_png_to_func(Sink.write, &sink, w, h, 3, rgb.ptr, w * 3),
+        .jpg => stb.stbi_write_jpg_to_func(Sink.write, &sink, w, h, 3, rgb.ptr, jpeg_quality),
+        .bmp => stb.stbi_write_bmp_to_func(Sink.write, &sink, w, h, 3, rgb.ptr),
+        .tga => stb.stbi_write_tga_to_func(Sink.write, &sink, w, h, 3, rgb.ptr),
+    };
+    if (sink.failed) return error.OutOfMemory;
+    if (result == 0) return error.ImageWriteFailed;
+
+    return sink.bytes.toOwnedSlice();
 }
 
-fn saveOutputImage(ascii_img: []u8, img: core.Image, args: core.CoreParams) !void {
+fn saveOutput(path: []const u8, bytes: []const u8) !void {
+    try std.fs.cwd().writeFile(.{ .sub_path = path, .data = bytes });
+}
+
+fn saveOutputImage(allocator: std.mem.Allocator, ascii_img: []const u8, img: core.Image, args: core.CoreParams) !void {
     var out_w: usize = undefined;
     var out_h: usize = undefined;
     if (args.render == .Pixels) {
@@ -222,80 +274,76 @@ fn saveOutputImage(ascii_img: []u8, img: core.Image, args: core.CoreParams) !voi
     out_w = @max(out_w, 1);
     out_h = @max(out_h, 1);
 
-    const save_result = stb.stbi_write_png(
-        @ptrCast(args.output.?.ptr),
-        @intCast(out_w),
-        @intCast(out_h),
-        3, // ascii_img is RGB
-        @ptrCast(ascii_img.ptr),
-        @intCast(out_w * 3),
-    );
-    if (save_result == 0) {
-        std.debug.print("Error writing output image\n", .{});
-        return error.ImageWriteFailed;
-    }
+    const format = try ImageFormat.fromPath(args.output.?);
+    const encoded = try encodeImage(allocator, format, ascii_img, out_w, out_h);
+    defer allocator.free(encoded);
+    try saveOutput(args.output.?, encoded);
+}
+
+/// Picks the character grid for an image in a terminal of the given size.
+/// Two columns and four rows are left free for the stats line and padding.
+pub fn fitToTerminal(img_w: usize, img_h: usize, size: term.TermSize, stretched: bool) !struct { w: usize, h: usize } {
+    if (size.w == 0 or size.h < 2) return error.TerminalTooSmall;
+
+    const max_w = @max(size.w -| 2, 1);
+    const max_h = @max(size.h -| 4, 1);
+    if (stretched) return .{ .w = max_w, .h = max_h };
+
+    const w: f64 = @floatFromInt(img_w);
+    const h: f64 = @floatFromInt(img_h);
+    const scale = @min(@as(f64, @floatFromInt(max_w)) / w, @as(f64, @floatFromInt(max_h)) / h);
+
+    // Terminal cells are about twice as tall as they are wide
+    return .{
+        .w = std.math.clamp(@as(usize, @intFromFloat(@round(w * scale))), 1, max_w),
+        .h = std.math.clamp(@as(usize, @intFromFloat(@round(h * scale / 2))), 1, max_h),
+    };
+}
+
+fn freeEdges(allocator: std.mem.Allocator, edges: core.EdgeData) void {
+    allocator.free(edges.grayscale);
+    allocator.free(edges.magnitude);
+    allocator.free(edges.direction);
 }
 
 pub fn processImage(allocator: std.mem.Allocator, args: core.CoreParams) !void {
-    const original_img = try loadAndScaleImage(allocator, args);
-
-    // Safety check for image dimensions
-    if (original_img.width == 0 or original_img.height == 0) {
-        std.debug.print("Error: Invalid image dimensions\n", .{});
-        return error.InvalidImageDimensions;
-    }
-
-    const expected_size = original_img.width * original_img.height * original_img.channels;
-    const adjusted_data = if (args.auto_adjust)
-        try core.autoBrightnessContrast(allocator, original_img, 1.0)
-    else
-        try allocator.dupe(u8, original_img.data[0..expected_size]);
-
-    const adjusted_img = core.Image{
-        .data = adjusted_data,
-        .width = original_img.width,
-        .height = original_img.height,
-        .channels = original_img.channels,
+    // Reject an unsupported extension before doing any work
+    if (args.output_type == .Image) _ = ImageFormat.fromPath(args.output.?) catch |err| {
+        std.debug.print("Error: Unsupported output format: {s} (use .png, .jpg, .jpeg, .bmp, .tga or .txt)\n", .{args.output.?});
+        return err;
     };
 
-    const edge_result = try core.detectEdges(allocator, adjusted_img, args.detect_edges, args.sigma1, args.sigma2);
+    const original_img = try loadAndScaleImage(allocator, args);
+    defer allocator.free(original_img.data);
+
+    var adjusted_img = original_img;
+    if (args.auto_adjust) adjusted_img.data = try core.autoBrightnessContrast(allocator, original_img, 1.0);
+    defer if (args.auto_adjust) allocator.free(adjusted_img.data);
 
     switch (args.output_type) {
         core.OutputType.Image => {
             const out_img = if (args.render == .Pixels)
                 try core.generatePixelDither(allocator, adjusted_img, args)
-            else
-                try core.generateAsciiArt(
+            else blk: {
+                const edge_result = try core.detectEdges(allocator, adjusted_img, args.detect_edges, args.sigma1, args.sigma2);
+                defer if (edge_result) |edges| freeEdges(allocator, edges);
+                break :blk try core.generateAsciiArt(
                     allocator,
                     adjusted_img,
                     edge_result,
                     args,
                 );
-            try saveOutputImage(out_img, adjusted_img, args);
+            };
+            defer allocator.free(out_img);
+            try saveOutputImage(allocator, out_img, adjusted_img, args);
         },
         core.OutputType.Stdout => {
             var t = try term.init(allocator, args.ascii_chars);
+            defer t.deinit();
 
-            var new_w: usize = 0;
-            var new_h: usize = 0;
-            if (args.stretched) {
-                new_w = t.size.w - 2;
-                new_h = t.size.h - 4;
-            } else {
-                const rw = adjusted_img.width / (t.size.w - 2);
-                const rh = adjusted_img.height / (t.size.h - 4);
-                if (rw > rh) {
-                    new_h = adjusted_img.height / (rw * 2);
-                    new_w = t.size.w - 2;
-                } else {
-                    new_h = (t.size.h - 4) / 2;
-                    new_w = adjusted_img.width / rh;
-                }
-            }
-            new_w = @max(new_w, 1);
-            new_h = @max(new_h, 1);
-
-            const img = try core.resizeImage(allocator, adjusted_img, new_w, new_h);
+            const fit = try fitToTerminal(adjusted_img.width, adjusted_img.height, t.size, args.stretched);
+            const img = try core.resizeImage(allocator, adjusted_img, fit.w, fit.h);
+            defer allocator.free(img.data);
 
             t.stats = .{
                 .original_w = adjusted_img.width,
@@ -307,6 +355,7 @@ pub fn processImage(allocator: std.mem.Allocator, args: core.CoreParams) !void {
             const img_len = img.height * img.width * img.channels;
 
             try t.enableAsciiMode();
+            defer t.disableAsciiMode() catch {};
             const params = term.RenderParams{
                 .img = img.data[0..img_len],
                 .width = img.width,
@@ -318,27 +367,33 @@ pub fn processImage(allocator: std.mem.Allocator, args: core.CoreParams) !void {
             try t.renderAsciiArt(params);
 
             // Wait for user input before exiting
-            _ = try t.stdin.readByte();
-            try t.disableAsciiMode();
+            _ = t.stdin.readByte() catch |err| switch (err) {
+                error.EndOfStream => {},
+                else => return err,
+            };
         },
         core.OutputType.Text => {
-            // 1 : og
-            // dr : grid
-            var img: core.Image = adjusted_img;
-            var h = adjusted_img.height;
-            const w = adjusted_img.width;
-            if (adjusted_img.height >= 2) {
-                h = adjusted_img.height / 2;
-                img = try core.resizeImage(allocator, adjusted_img, w, h);
-            }
+            // Characters are about twice as tall as they are wide, so halve the height
+            const halved = adjusted_img.height >= 2;
+            const img = if (halved)
+                try core.resizeImage(allocator, adjusted_img, adjusted_img.width, adjusted_img.height / 2)
+            else
+                adjusted_img;
+            defer if (halved) allocator.free(img.data);
+
+            // Edges are looked up by position, so detect them on the image being drawn
+            const edge_result = try core.detectEdges(allocator, img, args.detect_edges, args.sigma1, args.sigma2);
+            defer if (edge_result) |edges| freeEdges(allocator, edges);
+
             const ascii_txt = try generateAsciiTxt(
                 allocator,
                 img,
                 edge_result,
                 args,
             );
-            try saveOutputTxt(ascii_txt, args);
+            defer allocator.free(ascii_txt);
+            try saveOutput(args.output.?, ascii_txt);
         },
-        else => {},
+        core.OutputType.Video => return error.UnsupportedOutputType,
     }
 }
