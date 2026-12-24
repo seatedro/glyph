@@ -11,9 +11,6 @@ const version = build_options.version;
 const version_string = std.fmt.comptimePrint("{d}.{d}.{d}", .{ version.major, version.minor, version.patch });
 
 const video = if (build_options.av) @import("libglyphav") else struct {
-    pub fn isVideoFile(_: []const u8) bool {
-        return false;
-    }
     pub fn processVideo(_: std.mem.Allocator, _: core.CoreParams) !void {
         return error.AVDisabled;
     }
@@ -149,6 +146,7 @@ fn sortCharsBySize(allocator: std.mem.Allocator, input: []const u8) ![]const u8 
 
     // Create the sorted string
     var result = std.ArrayList(u8).init(allocator);
+    errdefer result.deinit();
     for (char_infos.items) |char_info| {
         try result.appendSlice(char_info.char);
     }
@@ -163,8 +161,16 @@ fn hexToRgb(hex: []const u8) ![3]u8 {
     return rgb;
 }
 
+fn isHttpUrl(path: []const u8) bool {
+    return std.ascii.startsWithIgnoreCase(path, "http://") or std.ascii.startsWithIgnoreCase(path, "https://");
+}
+
 pub fn isVideoFile(file_path: []const u8) bool {
-    const extension = std.fs.path.extension(file_path);
+    const path = if (isHttpUrl(file_path)) blk: {
+        const uri = std.Uri.parse(file_path) catch return false;
+        break :blk uri.path.percent_encoded;
+    } else file_path;
+    const extension = std.fs.path.extension(path);
     if (mime.extension_map.get(extension)) |mime_type| {
         return switch (mime_type) {
             .@"video/3gpp",
@@ -175,6 +181,9 @@ pub fn isVideoFile(file_path: []const u8) bool {
             .@"video/ogg",
             .@"video/quicktime",
             .@"video/webm",
+            .@"video/x-flv",
+            .@"video/x-matroska",
+            .@"video/x-ms-wmv",
             .@"video/x-msvideo",
             .@"image/gif",
             => true,
@@ -184,86 +193,140 @@ pub fn isVideoFile(file_path: []const u8) bool {
     return false;
 }
 
+fn outputType(input_is_video: bool, output: ?[]const u8) !core.OutputType {
+    const path = output orelse return .Stdout;
+    if (isVideoFile(path)) {
+        if (!input_is_video) return error.ImageToVideo;
+        return .Video;
+    }
+    if (input_is_video) return error.VideoToImageOrText;
+    return if (std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".txt")) .Text else .Image;
+}
+
+const FileIdentity = struct {
+    device: if (builtin.os.tag == .windows) u32 else std.posix.dev_t,
+    inode: u64,
+};
+
+fn fileIdentity(dir: std.fs.Dir, path: []const u8) !FileIdentity {
+    if (builtin.os.tag == .windows) {
+        const win = std.os.windows;
+        const api = struct {
+            extern "kernel32" fn GetFileInformationByHandle(win.HANDLE, *win.BY_HANDLE_FILE_INFORMATION) callconv(.winapi) win.BOOL;
+        };
+        const file = try dir.openFile(path, .{});
+        defer file.close();
+        var info: win.BY_HANDLE_FILE_INFORMATION = undefined;
+        if (api.GetFileInformationByHandle(file.handle, &info) == 0) return win.unexpectedError(win.GetLastError());
+        return .{
+            .device = info.dwVolumeSerialNumber,
+            .inode = (@as(u64, info.nFileIndexHigh) << 32) | info.nFileIndexLow,
+        };
+    }
+    const stat = try std.posix.fstatat(dir.fd, path, 0);
+    return .{ .device = stat.dev, .inode = stat.ino };
+}
+
+fn sameVideoFile(dir: std.fs.Dir, input: []const u8, output: []const u8) !bool {
+    if (isHttpUrl(input)) return false;
+    const dest = fileIdentity(dir, output) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    const source = try fileIdentity(dir, input);
+    return source.device == dest.device and source.inode == dest.inode;
+}
+
 // -----------------------
 // MAIN ENTRYPOINT AND HELPER FUNCTIONS
 // -----------------------
 
-fn fail(comptime format: []const u8, values: anytype) noreturn {
+fn fail(comptime format: []const u8, values: anytype) u8 {
     std.debug.print("Error: " ++ format ++ "\n", values);
-    std.process.exit(1);
+    return 1;
 }
 
-fn failUsage(diag: args.Diagnostic, err: args.Error) noreturn {
+fn failUsage(diag: args.Diagnostic, err: args.Error) u8 {
     const stderr = std.io.getStdErr().writer();
     stderr.writeAll("Error: ") catch {};
     diag.write(err, stderr) catch {};
     stderr.writeAll("\nRun 'glyph --help' for usage.\n") catch {};
-    std.process.exit(1);
+    return 1;
 }
 
-pub fn main() !void {
+pub fn main() !u8 {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
     const allocator = gpa.allocator();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
+    const cli = arena.allocator();
 
-    const process_args = try std.process.argsAlloc(arena.allocator());
-    const argv = try arena.allocator().alloc([]const u8, process_args.len - 1);
+    const process_args = try std.process.argsAlloc(cli);
+    const argv = try cli.alloc([]const u8, process_args.len - 1);
     for (argv, process_args[1..]) |*arg, process_arg| arg.* = process_arg;
 
     var diag: args.Diagnostic = .{};
-    const parsed = args.parse(Options, flags, argv, &diag) catch |err| failUsage(diag, err);
+    const parsed = args.parse(Options, flags, argv, &diag) catch |err| return failUsage(diag, err);
     const options = parsed.options;
 
     if (options.help) {
         try std.io.getStdOut().writer().writeAll(usage);
-        std.process.exit(0);
+        return 0;
     }
 
     if (options.version) {
         try std.io.getStdOut().writer().writeAll(version_string ++ "\n");
-        std.process.exit(0);
+        return 0;
     }
 
-    const input = options.input orelse fail("input file must be specified.", .{});
-
-    const output_type = if (options.output) |op| blk: {
-        const ext = std.fs.path.extension(op);
-        if (std.mem.eql(u8, ext, ".txt")) {
-            break :blk core.OutputType.Text;
-        } else if (isVideoFile(op)) {
-            break :blk core.OutputType.Video;
-        } else {
-            break :blk core.OutputType.Image;
-        }
-    } else core.OutputType.Stdout;
-
-    if (!build_options.av and output_type == core.OutputType.Video) {
-        std.debug.print("Error: Video output requested but AV support is disabled. Rebuild with -Dav.\n", .{});
-        std.process.exit(2);
+    const input = options.input orelse return fail("input file must be specified.", .{});
+    const input_is_video = isVideoFile(input);
+    const output_type = outputType(input_is_video, options.output) catch |err| switch (err) {
+        error.ImageToVideo => return fail("Still images cannot be exported to video or GIF. Use .png or .txt instead.", .{}),
+        error.VideoToImageOrText => return fail("Video and GIF inputs require a video or GIF output. Use .mp4 or .gif, or omit -o for playback.", .{}),
+    };
+    if (output_type == .Video) {
+        const same = sameVideoFile(std.fs.cwd(), input, options.output.?) catch |err|
+            return fail("Cannot check video input and output files: {s}.", .{@errorName(err)});
+        if (same) return fail("Video input and output refer to the same file. Choose a different output path.", .{});
+    }
+    if (input_is_video and !build_options.av) {
+        std.debug.print("Error: Video input detected but AV support is disabled. Rebuild with -Dav.\n", .{});
+        return 2;
     }
 
-    var ffmpeg_options = std.StringHashMap([]const u8).init(allocator);
-    errdefer ffmpeg_options.deinit();
+    const params = makeParams(cli, parsed, output_type, &diag) catch |err| switch (err) {
+        error.InvalidUtf8 => return fail("--ascii_chars must be valid UTF-8.", .{}),
+        error.NoRenderableChars => return fail("--ascii_chars has no characters that can be rendered.", .{}),
+        error.UnexpectedArgument, error.MissingValue => return failUsage(diag, @errorCast(err)),
+        else => return err,
+    };
+    if (input_is_video) {
+        try video.processVideo(allocator, params);
+    } else {
+        try image.processImage(allocator, params);
+    }
+    return 0;
+}
+
+fn makeParams(arena: std.mem.Allocator, parsed: args.Parsed(Options), output_type: core.OutputType, diag: *args.Diagnostic) !core.CoreParams {
+    const options = parsed.options;
+    var ffmpeg_options = std.StringHashMap([]const u8).init(arena);
     if (parsed.rest.len > 0 and output_type != core.OutputType.Video) {
         std.debug.print("Warning: You have passed options not meant for this input/output type, they will be ignored.\n", .{});
     } else {
-        var pairs = args.PairIterator{ .argv = parsed.rest, .diag = &diag };
-        while (pairs.next() catch |err| failUsage(diag, err)) |pair| {
-            try ffmpeg_options.put(try arena.allocator().dupeZ(u8, pair.key), pair.value);
+        var pairs = args.PairIterator{ .argv = parsed.rest, .diag = diag };
+        while (try pairs.next()) |pair| {
+            try ffmpeg_options.put(try arena.dupeZ(u8, pair.key), pair.value);
         }
     }
 
-    const ascii_chars = selectChars(allocator, options) catch |err| switch (err) {
-        error.InvalidUtf8 => fail("--ascii_chars must be valid UTF-8.", .{}),
-        error.NoRenderableChars => fail("--ascii_chars has no characters that can be rendered.", .{}),
-        else => return err,
-    };
+    const ascii_chars = try selectChars(arena, options);
+    const ascii_info = try core.initAsciiChars(arena, ascii_chars);
 
-    const ascii_info = try core.initAsciiChars(allocator, ascii_chars);
-
-    const params = core.CoreParams{
-        .input = input,
+    return .{
+        .input = options.input.?,
         .output_type = output_type,
         .output = options.output,
         .color = options.color,
@@ -298,18 +361,6 @@ pub fn main() !void {
         .fg_color = if (options.fg) |color| color.rgb else null,
         .bg_color = if (options.bg) |color| color.rgb else null,
     };
-
-    const input_is_video = isVideoFile(params.input);
-    if (input_is_video and !build_options.av) {
-        std.debug.print("Error: Video input detected but AV support is disabled. Rebuild with -Dav.\n", .{});
-        std.process.exit(2);
-    }
-
-    if (input_is_video) {
-        try video.processVideo(allocator, params);
-    } else {
-        try image.processImage(allocator, params);
-    }
 }
 
 test "flags - every short name maps to its long flag" {
@@ -416,4 +467,90 @@ test "selectChars" {
         }));
     }
     try std.testing.expectError(error.NoRenderableChars, selectChars(allocator, .{ .ascii_chars = "\n" }));
+}
+
+test "video classification recognizes mixed case and container aliases" {
+    for ([_][]const u8{
+        "clip.MP4", "clip.MoV", "clip.GIF",  "clip.mpg",
+        "clip.mkv", "clip.m4v", "clip.wmv",  "clip.flv",
+        "clip.qt",  "clip.mts", "clip.m2ts", "clip.WeBm",
+    }) |path| try std.testing.expect(isVideoFile(path));
+}
+
+test "video classification uses only the URL path but preserves local filename characters" {
+    for ([_][]const u8{
+        "https://example.org/Clip.MP4?token=1#frame",
+        "HTTP://example.org/clip.mpg#t=1",
+        "Https://example.org/clip.GiF?file=.png",
+        "local.png?token=.mp4",
+        "local.png#part.mkv",
+    }) |path| try std.testing.expect(isVideoFile(path));
+    for ([_][]const u8{
+        "https://example.org/Clip.PnG?token=.mp4", "http://example.org/still.jpg#part.gif",
+        "https://host.mp4?file=.gif",              "local.mp4?token=1",
+        "local.gif#part",                          "clip.mkv/still.png",
+    }) |path| try std.testing.expect(!isVideoFile(path));
+}
+
+test "output type rejects unsupported conversions before dispatch" {
+    try std.testing.expectEqual(core.OutputType.Stdout, try outputType(true, null));
+    try std.testing.expectEqual(core.OutputType.Stdout, try outputType(false, null));
+    try std.testing.expectEqual(core.OutputType.Text, try outputType(false, "out.TXT"));
+    try std.testing.expectEqual(core.OutputType.Image, try outputType(false, "out.PNG"));
+    for ([_][]const u8{ "out.MP4", "out.GIF", "out.mkv" }) |output| {
+        try std.testing.expectEqual(core.OutputType.Video, try outputType(true, output));
+        try std.testing.expectError(error.ImageToVideo, outputType(false, output));
+    }
+    for ([_][]const u8{ "out.txt", "out.TXT", "out.png", "out.JPG" }) |output| {
+        try std.testing.expectError(error.VideoToImageOrText, outputType(true, output));
+    }
+}
+
+test "video identity follows links and allows new or distinct outputs and HTTP inputs" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    try dir.writeFile(.{ .sub_path = "in.mp4", .data = "sample" });
+    try dir.writeFile(.{ .sub_path = "other.mp4", .data = "sample" });
+    try std.testing.expect(try sameVideoFile(dir, "in.mp4", "in.mp4"));
+    try std.testing.expect(!try sameVideoFile(dir, "in.mp4", "other.mp4"));
+    try std.testing.expect(!try sameVideoFile(dir, "in.mp4", "new.mp4"));
+    try std.testing.expect(!try sameVideoFile(dir, "HTTPS://example.org/in.mp4", "in.mp4"));
+    if (builtin.os.tag != .windows) {
+        try dir.symLink("in.mp4", "symlink.mp4", .{});
+        try std.posix.linkat(dir.fd, "in.mp4", dir.fd, "hardlink.mp4", 0);
+        try std.testing.expect(try sameVideoFile(dir, "in.mp4", "symlink.mp4"));
+        try std.testing.expect(try sameVideoFile(dir, "in.mp4", "hardlink.mp4"));
+        try std.testing.expect(try sameVideoFile(dir, "symlink.mp4", "hardlink.mp4"));
+    }
+}
+
+fn checkSortAllocations(allocator: std.mem.Allocator) !void {
+    const sorted = try sortCharsBySize(allocator, full_characters);
+    defer allocator.free(sorted);
+}
+
+test "sorting propagates allocation failures without leaking partial results" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkSortAllocations, .{});
+}
+
+fn checkParamAllocations(allocator: std.mem.Allocator) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var diag: args.Diagnostic = .{};
+    const url = "https://example.org/Clip.MP4?token=1#frame";
+    const parsed = try args.parse(Options, flags, &.{
+        "-i", url, "-o", "Out.GIF", "--ascii_chars", "█. ", "--", "-crf", "10", "--crf=20", "-preset", "fast",
+    }, &diag);
+    const params = try makeParams(arena.allocator(), parsed, .Video, &diag);
+    try std.testing.expectEqualStrings(url, params.input);
+    try std.testing.expectEqualStrings("Out.GIF", params.output.?);
+    try std.testing.expectEqualStrings(" .█", params.ascii_chars);
+    try std.testing.expectEqual(3, params.ascii_info.len);
+    try std.testing.expectEqualStrings("20", params.ffmpeg_options.get("crf").?);
+    try std.testing.expectEqualStrings("fast", params.ffmpeg_options.get("preset").?);
+}
+
+test "CLI arena owns the sorted ramp, character metadata and FFmpeg options" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkParamAllocations, .{});
 }
