@@ -33,8 +33,16 @@ pub fn build(b: *std.Build) !void {
         const ffmpeg_dep = b.lazyDependency("ffmpeg", .{ .target = target, .optimize = optimize }) orelse return;
         av_module = ffmpeg_dep.module("av");
         switch (target.result.os.tag) {
-            .macos => for ([_][]const u8{ "CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox" }) |framework| {
-                av_module.?.linkFramework(framework, .{});
+            .macos => {
+                const ffmpeg = ffmpeg_dep.artifact("ffmpeg");
+                for (ffmpeg.root_module.include_dirs.items) |dir| {
+                    if (dir != .config_header_step) continue;
+                    const header = dir.config_header_step;
+                    if (header.values.contains("CONFIG_PIC")) header.addValues(.{ .CONFIG_PIC = true });
+                }
+                for ([_][]const u8{ "CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox" }) |framework| {
+                    av_module.?.linkFramework(framework, .{});
+                }
             },
             .linux => av_module.?.linkSystemLibrary("va", .{}),
             .windows => {
