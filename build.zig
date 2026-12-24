@@ -4,9 +4,13 @@ const Module = std.Build.Module;
 pub fn build(b: *std.Build) !void {
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Omit debug information") orelse false;
-    const target = b.standardTargetOptions(.{});
-    const dep_stb = b.dependency("stb", .{});
     const av_enabled = b.option(bool, "av", "Enable FFmpeg/AV support") orelse true;
+    const host = b.graph.host.result;
+    const x265_sve = av_enabled and host.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(host.cpu.features, .sve);
+    const target = b.standardTargetOptions(.{
+        .default_target = if (x265_sve) .{ .cpu_model = .baseline } else .{},
+    });
+    const dep_stb = b.dependency("stb", .{});
 
     const manifest = try std.zon.parse.fromSlice(struct { version: []const u8 }, b.allocator, @embedFile("build.zig.zon"), null, .{ .ignore_unknown_fields = true });
     const version = try std.SemanticVersion.parse(manifest.version);
