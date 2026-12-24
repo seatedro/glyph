@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const clap = @import("clap");
+const args = @import("args.zig");
 const core = @import("libglyph");
 const image = @import("libglyphimg");
 const build_options = @import("build_options");
@@ -23,15 +23,94 @@ const default_block = " .:coPO?@█";
 const default_ascii = " .:coPO?@#";
 const full_characters = " .-:=+iltIcsv1x%7aejorzfnuCJT3*69LYpqy25SbdgFGOVXkPhmw48AQDEHKUZR@B#NW0M";
 
-fn getDefaultChars(symbols: ?[]const u8) []const u8 {
-    const symbol_type = if (symbols) |s|
-        if (std.mem.eql(u8, s, "ascii")) core.SymbolType.Ascii else core.SymbolType.Block
-    else
-        core.SymbolType.Ascii;
-    return switch (symbol_type) {
-        .Ascii => default_ascii,
-        .Block => default_block,
+const Symbols = enum { ascii, block };
+const Mode = enum { ascii, pixels };
+const Dither = enum { none, floydstein, bayer4, bayer8, bayer16 };
+
+const Color = struct {
+    rgb: [3]u8,
+
+    pub const expected = "a hex color like \"#ffffff\"";
+
+    pub fn parseArg(text: []const u8) ?Color {
+        return .{ .rgb = hexToRgb(text) catch return null };
+    }
+};
+
+const Options = struct {
+    help: bool = false,
+    version: bool = false,
+    input: ?[]const u8 = null,
+    output: ?[]const u8 = null,
+    color: bool = false,
+    invert_color: bool = false,
+    auto_adjust: bool = false,
+    scale: f32 = 1.0,
+    symbols: Symbols = .ascii,
+    detect_edges: bool = false,
+    sigma1: f32 = 0.5,
+    sigma2: f32 = 1.0,
+    brightness_boost: f32 = 1.0,
+    full_characters: bool = false,
+    ascii_chars: ?[]const u8 = null,
+    disable_sort: bool = false,
+    block_size: u8 = 8,
+    threshold_disabled: bool = false,
+    codec: ?[]const u8 = null,
+    keep_audio: bool = false,
+    stretched: bool = false,
+    frame_rate: ?f32 = null,
+    mode: Mode = .ascii,
+    dither: Dither = .none,
+    dither_levels: u8 = 2,
+    fg: ?Color = null,
+    bg: ?Color = null,
+};
+
+const flags: args.Flags(Options) = .{
+    .help = .{ .short = 'h', .help = "Print this help message and exit" },
+    .version = .{ .short = 'v', .help = "Prints the version and exit" },
+    .input = .{ .short = 'i', .help = "Input media file (img, video)" },
+    .output = .{ .short = 'o', .help = "Output file (img, video, txt)" },
+    .color = .{ .short = 'c', .help = "Use color ASCII characters" },
+    .invert_color = .{ .short = 'n', .help = "Inverts the color values" },
+    .auto_adjust = .{ .short = 'a', .help = "Auto adjusts the brightness and contrast of input media" },
+    .scale = .{ .short = 's', .help = "Scale factor (default: 1.0)", .bound = .positive },
+    .symbols = .{ .help = "Character set to use: \"ascii\" or \"block\" (default: ascii)" },
+    .detect_edges = .{ .short = 'e', .help = "Detect edges" },
+    .sigma1 = .{ .help = "Sigma 1 for DoG filter (default: 0.5)", .bound = .positive },
+    .sigma2 = .{ .help = "Sigma 2 for DoG filter (default: 1.0)", .bound = .positive },
+    .brightness_boost = .{ .short = 'b', .help = "Brightness boost (default: 1.0)", .bound = .non_negative },
+    .full_characters = .{ .help = "Uses full spectrum of characters in image." },
+    .ascii_chars = .{ .help = "Use what characters you want to use in the image. (default: \"" ++ default_ascii ++ "\")" },
+    .disable_sort = .{ .help = "Prevents sorting of the ascii_chars by size." },
+    .block_size = .{ .help = "Set the size of the blocks. (default: 8)", .bound = .positive },
+    .threshold_disabled = .{ .help = "Disables the threshold." },
+    .codec = .{ .help = "Encoder Codec like \"libx264\" or \"hevc_videotoolbox\" (optional)" },
+    .keep_audio = .{ .help = "Keeps the audio if input is a video" },
+    .stretched = .{ .help = "Resizes media to fit terminal window" },
+    .frame_rate = .{ .short = 'f', .help = "Target frame rate for video output (default: matches input fps)", .bound = .positive },
+    .mode = .{ .short = 'm', .help = "Render mode: \"ascii\" or \"pixels\" (default: ascii)" },
+    .dither = .{ .short = 'd', .help = "Dithering: \"none\", \"floydstein\", \"bayer4\", \"bayer8\", \"bayer16\" (default: none)" },
+    .dither_levels = .{ .help = "Levels for ordered dither (default: 2)" },
+    .fg = .{ .help = "Enter a hex value like \"#ffffff\" for the foreground color (default: \"#d36a6f\")" },
+    .bg = .{ .help = "Enter a hex value like \"#000000\" for the background color (default: \"#15091b\")" },
+};
+
+const usage = "Usage: glyph -i <input> [options] [-- <ffmpeg options>]\n\n" ++ args.help(Options, flags);
+
+fn selectChars(allocator: std.mem.Allocator, options: Options) ![]const u8 {
+    const custom = options.ascii_chars orelse {
+        if (options.full_characters) return full_characters;
+        return switch (options.symbols) {
+            .ascii => default_ascii,
+            .block => default_block,
+        };
     };
+    if (!std.unicode.utf8ValidateSlice(custom)) return error.InvalidUtf8;
+    const chars = if (options.disable_sort) custom else try sortCharsBySize(allocator, custom);
+    if (chars.len == 0) return error.NoRenderableChars;
+    return chars;
 }
 
 fn sortCharsBySize(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
@@ -78,12 +157,10 @@ fn sortCharsBySize(allocator: std.mem.Allocator, input: []const u8) ![]const u8 
 }
 
 fn hexToRgb(hex: []const u8) ![3]u8 {
-    if (hex[0] != '#') return error.InvalidHexString;
-    if (hex.len != 7) return error.InvalidHexString;
-    const r = try std.fmt.parseInt(u8, hex[1..3], 16);
-    const g = try std.fmt.parseInt(u8, hex[3..5], 16);
-    const b = try std.fmt.parseInt(u8, hex[5..7], 16);
-    return .{ r, g, b };
+    if (hex.len != 7 or hex[0] != '#') return error.InvalidHexString;
+    var rgb: [3]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&rgb, hex[1..]);
+    return rgb;
 }
 
 pub fn isVideoFile(file_path: []const u8) bool {
@@ -111,69 +188,46 @@ pub fn isVideoFile(file_path: []const u8) bool {
 // MAIN ENTRYPOINT AND HELPER FUNCTIONS
 // -----------------------
 
+fn fail(comptime format: []const u8, values: anytype) noreturn {
+    std.debug.print("Error: " ++ format ++ "\n", values);
+    std.process.exit(1);
+}
+
+fn failUsage(diag: args.Diagnostic, err: args.Error) noreturn {
+    const stderr = std.io.getStdErr().writer();
+    stderr.writeAll("Error: ") catch {};
+    diag.write(err, stderr) catch {};
+    stderr.writeAll("\nRun 'glyph --help' for usage.\n") catch {};
+    std.process.exit(1);
+}
+
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     const allocator = gpa.allocator();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    const params = comptime clap.parseParamsComptime(
-        \\-h, --help                     Print this help message and exit
-        \\-v, --version                  Prints the version and exit
-        \\-i, --input <str>              Input media file (img, video)
-        \\-o, --output <str>             Output file (img, video, txt)
-        \\-c, --color                    Use color ASCII characters
-        \\-n, --invert_color             Inverts the color values
-        \\-a, --auto_adjust              Auto adjusts the brightness and contrast of input media
-        \\-s, --scale <f32>              Scale factor (default: 1.0)
-        \\    --symbols <str>            Character set to use: "ascii" or "block" (default: ascii)
-        \\-e, --detect_edges             Detect edges
-        \\    --sigma1 <f32>             Sigma 1 for DoG filter (default: 0.5)
-        \\    --sigma2 <f32>             Sigma 2 for DoG filter (default: 1.0)
-        \\-b, --brightness_boost <f32>   Brightness boost (default: 1.0)
-        \\    --full_characters          Uses full spectrum of characters in image.
-        \\    --ascii_chars <str>        Use what characters you want to use in the image. (default: " .:-=+*%#@")
-        \\    --disable_sort             Prevents sorting of the ascii_chars by size.
-        \\    --block_size <u8>          Set the size of the blocks. (default: 8)
-        \\    --threshold_disabled       Disables the threshold.
-        \\    --codec <str>              Encoder Codec like "libx264" or "hevc_videotoolbox" (optional)
-        \\    --keep_audio               Keeps the audio if input is a video
-        \\    --stretched                Resizes media to fit terminal window
-        \\-f, --frame_rate <f32>         Target frame rate for video output (default: matches input fps)
-        \\-m, --mode <str>               Render mode: "ascii" or "pixels" (default: ascii)
-        \\-d, --dither <str>             Dithering: "none", "floydstein", "bayer4", "bayer8", "bayer16" (default: none)
-        \\    --dither_levels <u8>       Levels for ordered dither (default: 2)
-        \\    --fg <str>                 Enter a hex value like "#ffffff" for the foreground color (default: "#d36a6f")
-        \\    --bg <str>                 Enter a hex value like "#000000" for the background color (default: "#15091b")
-        \\<str>...
-    );
+    const process_args = try std.process.argsAlloc(arena.allocator());
+    const argv = try arena.allocator().alloc([]const u8, process_args.len - 1);
+    for (argv, process_args[1..]) |*arg, process_arg| arg.* = process_arg;
 
-    var diag = clap.Diagnostic{};
-    const res = clap.parse(clap.Help, &params, clap.parsers.default, .{
-        .allocator = allocator,
-        .diagnostic = &diag,
-    }) catch |err| {
-        diag.report(std.io.getStdErr().writer(), err) catch {};
-        return err;
-    };
-    defer res.deinit();
+    var diag: args.Diagnostic = .{};
+    const parsed = args.parse(Options, flags, argv, &diag) catch |err| failUsage(diag, err);
+    const options = parsed.options;
 
-    if (res.args.help != 0) {
-        try clap.help(std.io.getStdOut().writer(), clap.Help, &params, .{});
+    if (options.help) {
+        try std.io.getStdOut().writer().writeAll(usage);
         std.process.exit(0);
     }
 
-    if (res.args.version != 0) {
+    if (options.version) {
         try std.io.getStdOut().writer().writeAll(version_string ++ "\n");
         std.process.exit(0);
     }
 
-    if (res.args.input == null) {
-        std.debug.print("Error: input file must be specified.\n", .{});
-        std.process.exit(1);
-    }
+    const input = options.input orelse fail("input file must be specified.", .{});
 
-    const output_type = if (res.args.output) |op| blk: {
+    const output_type = if (options.output) |op| blk: {
         const ext = std.fs.path.extension(op);
         if (std.mem.eql(u8, ext, ".txt")) {
             break :blk core.OutputType.Text;
@@ -191,105 +245,175 @@ pub fn main() !void {
 
     var ffmpeg_options = std.StringHashMap([]const u8).init(allocator);
     errdefer ffmpeg_options.deinit();
-    var pos: usize = 0;
-    while (pos < res.positionals[0].len) : (pos += 2) {
-        if (output_type != core.OutputType.Video) {
-            std.debug.print("Warning: You have passed options not meant for this input/output type, they will be ignored.\n", .{});
-            break;
-        }
-        const positional = res.positionals[0][pos];
-        if (std.mem.startsWith(u8, positional, "-")) {
-            const key = positional[1..];
-            const val = if (pos + 1 < res.positionals[0].len) res.positionals[0][pos + 1] else return error.ValueNotFound;
-            try ffmpeg_options.put(key, val);
+    if (parsed.rest.len > 0 and output_type != core.OutputType.Video) {
+        std.debug.print("Warning: You have passed options not meant for this input/output type, they will be ignored.\n", .{});
+    } else {
+        var pairs = args.PairIterator{ .argv = parsed.rest, .diag = &diag };
+        while (pairs.next() catch |err| failUsage(diag, err)) |pair| {
+            try ffmpeg_options.put(try arena.allocator().dupeZ(u8, pair.key), pair.value);
         }
     }
 
-    const ascii_chars = blk: {
-        if (res.args.ascii_chars) |custom_chars| {
-            if (res.args.disable_sort != 0) {
-                break :blk custom_chars;
-            } else {
-                break :blk sortCharsBySize(allocator, custom_chars) catch getDefaultChars(res.args.symbols);
-            }
-        } else if (res.args.full_characters != 0) {
-            break :blk full_characters;
-        } else {
-            break :blk getDefaultChars(res.args.symbols);
-        }
+    const ascii_chars = selectChars(allocator, options) catch |err| switch (err) {
+        error.InvalidUtf8 => fail("--ascii_chars must be valid UTF-8.", .{}),
+        error.NoRenderableChars => fail("--ascii_chars has no characters that can be rendered.", .{}),
+        else => return err,
     };
 
     const ascii_info = try core.initAsciiChars(allocator, ascii_chars);
 
-    const dither = blk: {
-        if (res.args.dither) |d| {
-            if (std.mem.eql(u8, d, "none")) break :blk core.DitherType.None;
-            if (std.mem.eql(u8, d, "floydstein")) break :blk core.DitherType.FloydSteinberg;
-            if (std.mem.eql(u8, d, "bayer4")) break :blk core.DitherType.Bayer4;
-            if (std.mem.eql(u8, d, "bayer8")) break :blk core.DitherType.Bayer8;
-            if (std.mem.eql(u8, d, "bayer16")) break :blk core.DitherType.Bayer16;
-        }
-        break :blk core.DitherType.None;
-    };
-
-    const render: core.RenderType = blk: {
-        if (res.args.mode) |m| {
-            if (std.mem.eql(u8, m, "pixels")) break :blk .Pixels;
-        }
-        break :blk .Ascii;
-    };
-
-    const dither_levels: u8 = res.args.dither_levels orelse 2;
-
-    const fg_color = blk: {
-        if (res.args.fg != null) {
-            break :blk try hexToRgb(res.args.fg.?);
-        } else break :blk null;
-    };
-
-    const bg_color = blk: {
-        if (res.args.bg != null) {
-            break :blk try hexToRgb(res.args.bg.?);
-        } else break :blk null;
-    };
-
-    const args = core.CoreParams{
-        .input = res.args.input.?,
+    const params = core.CoreParams{
+        .input = input,
         .output_type = output_type,
-        .output = res.args.output,
-        .color = res.args.color != 0,
-        .invert_color = res.args.invert_color != 0,
-        .auto_adjust = res.args.auto_adjust != 0,
-        .scale = res.args.scale orelse 1.0,
-        .detect_edges = res.args.detect_edges != 0,
-        .sigma1 = res.args.sigma1 orelse 0.5,
-        .sigma2 = res.args.sigma2 orelse 1.0,
-        .brightness_boost = res.args.brightness_boost orelse 1.0,
+        .output = options.output,
+        .color = options.color,
+        .invert_color = options.invert_color,
+        .auto_adjust = options.auto_adjust,
+        .scale = options.scale,
+        .detect_edges = options.detect_edges,
+        .sigma1 = options.sigma1,
+        .sigma2 = options.sigma2,
+        .brightness_boost = options.brightness_boost,
         .ascii_chars = ascii_chars,
         .ascii_info = ascii_info,
-        .block_size = res.args.block_size orelse 8,
-        .threshold_disabled = res.args.threshold_disabled != 0,
-        .codec = res.args.codec,
-        .keep_audio = res.args.keep_audio != 0,
+        .block_size = options.block_size,
+        .threshold_disabled = options.threshold_disabled,
+        .codec = options.codec,
+        .keep_audio = options.keep_audio,
         .ffmpeg_options = ffmpeg_options,
-        .frame_rate = res.args.frame_rate,
-        .stretched = res.args.stretched != 0,
-        .dither = dither,
-        .render = render,
-        .dither_levels = dither_levels,
-        .fg_color = fg_color,
-        .bg_color = bg_color,
+        .frame_rate = options.frame_rate,
+        .stretched = options.stretched,
+        .dither = switch (options.dither) {
+            .none => .None,
+            .floydstein => .FloydSteinberg,
+            .bayer4 => .Bayer4,
+            .bayer8 => .Bayer8,
+            .bayer16 => .Bayer16,
+        },
+        .render = switch (options.mode) {
+            .ascii => .Ascii,
+            .pixels => .Pixels,
+        },
+        .dither_levels = options.dither_levels,
+        .fg_color = if (options.fg) |color| color.rgb else null,
+        .bg_color = if (options.bg) |color| color.rgb else null,
     };
 
-    const input_is_video = isVideoFile(args.input);
+    const input_is_video = isVideoFile(params.input);
     if (input_is_video and !build_options.av) {
         std.debug.print("Error: Video input detected but AV support is disabled. Rebuild with -Dav.\n", .{});
         std.process.exit(2);
     }
 
     if (input_is_video) {
-        try video.processVideo(allocator, args);
+        try video.processVideo(allocator, params);
     } else {
-        try image.processImage(allocator, args);
+        try image.processImage(allocator, params);
     }
+}
+
+test "flags - every short name maps to its long flag" {
+    var diag: args.Diagnostic = .{};
+    const parsed = try args.parse(Options, flags, &.{
+        "-hvcnae", "-i",     "in.png", "-o=out.mp4", "-s", "2",    "-b1.5", "-f", "12",
+        "-m",      "pixels", "-d",     "bayer8",     "--", "-crf", "20",
+    }, &diag);
+    try std.testing.expectEqualDeep(Options{
+        .help = true,
+        .version = true,
+        .color = true,
+        .invert_color = true,
+        .auto_adjust = true,
+        .detect_edges = true,
+        .input = "in.png",
+        .output = "out.mp4",
+        .scale = 2,
+        .brightness_boost = 1.5,
+        .frame_rate = 12,
+        .mode = .pixels,
+        .dither = .bayer8,
+    }, parsed.options);
+    try std.testing.expectEqual(2, parsed.rest.len);
+}
+
+test "flags - every long-only flag" {
+    var diag: args.Diagnostic = .{};
+    const parsed = try args.parse(Options, flags, &.{
+        "--symbols",            "block",         "--sigma1", "0.7",            "--sigma2",     "1.4",
+        "--full_characters",    "--ascii_chars", " .#",      "--disable_sort", "--block_size", "4",
+        "--threshold_disabled", "--codec",       "libx264",  "--keep_audio",   "--stretched",  "--dither_levels",
+        "0",                    "--fg",          "#AA00bb",  "--bg=#123456",
+    }, &diag);
+    try std.testing.expectEqualDeep(Options{
+        .symbols = .block,
+        .sigma1 = 0.7,
+        .sigma2 = 1.4,
+        .full_characters = true,
+        .ascii_chars = " .#",
+        .disable_sort = true,
+        .block_size = 4,
+        .threshold_disabled = true,
+        .codec = "libx264",
+        .keep_audio = true,
+        .stretched = true,
+        .dither_levels = 0,
+        .fg = .{ .rgb = .{ 0xaa, 0x00, 0xbb } },
+        .bg = .{ .rgb = .{ 0x12, 0x34, 0x56 } },
+    }, parsed.options);
+}
+
+test "flags - rejects values the renderers cannot handle" {
+    var diag: args.Diagnostic = .{};
+    for ([_][2][]const u8{
+        .{ "--symbols", "bogus" },
+        .{ "--mode", "typo" },
+        .{ "--dither", "bad" },
+        .{ "--block_size", "0" },
+        .{ "--scale", "0" },
+        .{ "--sigma1", "nan" },
+        .{ "--sigma2", "-1" },
+        .{ "--frame_rate", "inf" },
+        .{ "--brightness_boost", "-1" },
+        .{ "--fg", "" },
+        .{ "--bg", "#+a+0+1" },
+    }) |argv| {
+        try std.testing.expectError(error.InvalidValue, args.parse(Options, flags, &argv, &diag));
+    }
+}
+
+test "usage - documents the real default characters" {
+    try std.testing.expect(std.mem.indexOf(u8, usage, "(default: \" .:coPO?@#\")") != null);
+}
+
+test "hexToRgb" {
+    try std.testing.expectEqual([3]u8{ 0xd3, 0x6a, 0x6F }, try hexToRgb("#d36a6F"));
+    for ([_][]const u8{ "", "#", "#fff", "ffffff", "ffffff0", "#fffffff", "#+a+0+1", "#-0-0-0", "#xyz123" }) |hex| {
+        try std.testing.expect(std.meta.isError(hexToRgb(hex)));
+    }
+}
+
+test "selectChars" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectEqualStrings(default_ascii, try selectChars(allocator, .{}));
+    try std.testing.expectEqualStrings(default_block, try selectChars(allocator, .{ .symbols = .block }));
+    try std.testing.expectEqualStrings(full_characters, try selectChars(allocator, .{ .full_characters = true }));
+    try std.testing.expectEqualStrings("# .", try selectChars(allocator, .{ .ascii_chars = "# .", .disable_sort = true }));
+
+    const sorted = try selectChars(allocator, .{ .ascii_chars = "█. " });
+    defer allocator.free(sorted);
+    try std.testing.expectEqualStrings(" .█", sorted);
+
+    for ([_]bool{ false, true }) |disable_sort| {
+        for ([_][]const u8{ "\xff", ".\xe2" }) |chars| {
+            try std.testing.expectError(error.InvalidUtf8, selectChars(allocator, .{
+                .ascii_chars = chars,
+                .disable_sort = disable_sort,
+            }));
+        }
+        try std.testing.expectError(error.NoRenderableChars, selectChars(allocator, .{
+            .ascii_chars = "",
+            .disable_sort = disable_sort,
+        }));
+    }
+    try std.testing.expectError(error.NoRenderableChars, selectChars(allocator, .{ .ascii_chars = "\n" }));
 }

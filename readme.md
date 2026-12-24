@@ -49,7 +49,7 @@ Basic usage (default Zig install path is `./zig-out/bin`):
 - `    --sigma2 <f32>`: DoG sigma2 (default 1.0)
 - `-b, --brightness_boost <f32>`: Brightness multiplier (default 1.0)
 - `    --full_characters`: Use full character spectrum
-- `    --ascii_chars <str>`: Custom characters (default: " .:-=+*%#@")
+- `    --ascii_chars <str>`: Custom characters (default: " .:coPO?@#")
 - `    --disable_sort`: Don’t sort `--ascii_chars` by size
 - `    --block_size <u8>`: ASCII block size (default 8)
 - `    --threshold_disabled`: Disable threshold

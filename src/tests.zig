@@ -6,6 +6,11 @@ const build_options = @import("build_options");
 pub const video = if (build_options.av) @import("libglyphav") else struct {};
 const stb = core.stb;
 
+test {
+    _ = @import("args.zig");
+    _ = @import("main.zig");
+}
+
 test "loadImage - png" {
     const allocator = std.testing.allocator;
     const test_path = "test_img.png";

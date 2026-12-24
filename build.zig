@@ -128,8 +128,7 @@ pub fn build(b: *std.Build) !void {
         .link_libc = true,
     });
     rain.root_module.addImport("libglyphterm", buildOpts.term);
-    const clap_dep = b.dependency("clap", .{});
-    rain.root_module.addImport("clap", clap_dep.module("clap"));
+    rain.root_module.addAnonymousImport("args", .{ .root_source_file = b.path("src/args.zig") });
     b.installArtifact(rain);
     rain_step.dependOn(&rain.step);
     rain_step.dependOn(&b.addInstallArtifact(rain, .{}).step);
@@ -154,8 +153,6 @@ fn setupExecutable(
     });
     exe.root_module.addImport("build_options", buildOptionsModule(self, b));
 
-    const clap = b.dependency("clap", .{});
-    exe.root_module.addImport("clap", clap.module("clap"));
     exe.root_module.addImport("libglyph", self.libglyph);
     exe.root_module.addImport("libglyphimg", self.img);
     if (self.av_enabled) {
@@ -200,8 +197,6 @@ fn setupTest(
     });
     unit_test.root_module.addImport("build_options", buildOptionsModule(self, b));
 
-    const clap = b.dependency("clap", .{});
-    unit_test.root_module.addImport("clap", clap.module("clap"));
     unit_test.root_module.addImport("libglyph", self.libglyph);
     unit_test.root_module.addImport("libglyphimg", self.img);
     if (self.av_enabled) {
