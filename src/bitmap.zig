@@ -136,6 +136,8 @@ pub const font8x8_basic: [128][8]u8 = .{
 /// Contains an 8x8 font map for unicode points U+2580 - U+259F (block elements)
 /// Author: Daniel Hepper <daniel@hepper.net>
 /// URL: https://github.com/dhepper/font8x8
+/// Rows keep the upstream order, where the low bit is the leftmost pixel. `getCharSet` reverses
+/// them to match `font8x8_basic`.
 pub const font8x8_block: [32][8]u8 = .{
     .{ 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00 }, // U+2580 (top half)
     .{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF }, // U+2581 (box 1/8)
@@ -174,12 +176,29 @@ pub const font8x8_block: [32][8]u8 = .{
 pub fn getCharSet(bytes: []const u8) ![8]u8 {
     const char = try std.unicode.utf8Decode(bytes);
     // 0x2580 is the first block character
-    if (char > 0x2580 and char <= 0x259F) {
-        return font8x8_block[char - 0x2580];
+    if (char >= 0x2580 and char <= 0x259F) {
+        const rows: @Vector(8, u8) = font8x8_block[char - 0x2580];
+        return @bitReverse(rows);
     }
     if (char >= 0 and char <= 0x007F) {
         return font8x8_basic[char];
     }
     std.debug.print("Character: {any}\n", .{char});
     return error.InvalidChar;
+}
+
+test "getCharSet - covers the block element range" {
+    try std.testing.expectEqual([8]u8{ 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0 }, try getCharSet("▀"));
+    try std.testing.expectEqual([8]u8{ 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF }, try getCharSet("▄"));
+    try std.testing.expectEqual([_]u8{0xFF} ** 8, try getCharSet("█"));
+    try std.testing.expectEqual([8]u8{ 0xF0, 0xF0, 0xF0, 0xF0, 0xFF, 0xFF, 0xFF, 0xFF }, try getCharSet("▙"));
+    try std.testing.expectError(error.InvalidChar, getCharSet("╿"));
+    try std.testing.expectError(error.InvalidChar, getCharSet("■"));
+}
+
+test "getCharSet - block columns are leftmost in the high bit" {
+    try std.testing.expectEqual([_]u8{0xF0} ** 8, try getCharSet("▌"));
+    try std.testing.expectEqual([_]u8{0x0F} ** 8, try getCharSet("▐"));
+    try std.testing.expectEqual([_]u8{0x80} ** 8, try getCharSet("▏"));
+    try std.testing.expectEqual([_]u8{0x01} ** 8, try getCharSet("▕"));
 }
