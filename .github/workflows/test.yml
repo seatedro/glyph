@@ -58,7 +58,7 @@ jobs:
         run: |
           flags=(-Dav=${{ matrix.av }} -Doptimize=ReleaseSafe)
           if [[ "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]]; then
-            flags+=(-Dtarget=aarch64-macos -Dcpu=baseline)
+            flags+=(-Dtarget=aarch64-native -Dcpu=baseline)
           fi
           zig build "${flags[@]}"
           zig build check "${flags[@]}"

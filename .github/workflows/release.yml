@@ -55,6 +55,8 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then
             target+=-gnu
             flags+=(--search-prefix "$RUNNER_TEMP/va")
+          elif [[ "$RUNNER_OS" == macOS ]]; then
+            target=aarch64-native
           fi
           zig build -Dtarget="$target" "${flags[@]}"
           zig build test -Dtarget="$target" "${flags[@]}"
