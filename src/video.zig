@@ -296,7 +296,7 @@ const Timeline = struct {
 };
 
 /// AVCOL_SPC_* and SWS_CS_* share values. Untagged video follows the usual SD/HD split.
-fn swsColorspace(colorspace: c_uint, height: c_int) c_int {
+fn swsColorspace(colorspace: av.enum_AVColorSpace, height: c_int) c_int {
     return switch (colorspace) {
         av.AVCOL_SPC_BT709 => av.SWS_CS_ITU709,
         av.AVCOL_SPC_FCC => av.SWS_CS_FCC,
