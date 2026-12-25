@@ -3,58 +3,61 @@ name: Build Rain
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-rain:
-    name: Build Rain on ${{ matrix.os }} (${{ matrix.arch }})
+    name: Build Rain for ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         include:
-          # arm
-          - os: macos-latest
-            arch: aarch64
+          - os: macos-15
             target: aarch64-macos
-          - os: macos-13
-            arch: x86_64
+          - os: macos-15-intel
             target: x86_64-macos
-          - os: ubuntu-24.04
-            arch: aarch64
+          - os: ubuntu-24.04-arm
             target: aarch64-linux
-          # x86
-          - os: ubuntu-latest
-            arch: x86_64
+          - os: ubuntu-24.04
             target: x86_64-linux
-          - os: windows-latest
-            arch: x86_64
+          - os: windows-2025
             target: x86_64-windows
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-    - name: Set up Zig
-      uses: mlugg/setup-zig@v1
-      with:
-        version: 0.14.0
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.14.1
+          cache-key: rain-${{ matrix.target }}
 
-    - name: Build Rain
-      run: |
-        zig build rain -Doptimize=ReleaseFast -Dstrip=true
+      - name: Build and verify Rain
+        shell: bash
+        run: |
+          target=${{ matrix.target }}
+          zig build rain -Dav=false -Doptimize=ReleaseFast -Dstrip=true -Dtarget="$target" -Dcpu=baseline
+          ./zig-out/bin/rain --help
+          case "$target" in
+            aarch64-linux) file zig-out/bin/rain | grep -i 'aarch64' ;;
+            aarch64-macos) file zig-out/bin/rain | grep 'arm64' ;;
+            x86_64-linux) file zig-out/bin/rain | grep 'x86-64' ;;
+            x86_64-macos) file zig-out/bin/rain | grep 'x86_64' ;;
+            x86_64-windows)
+              llvm-readobj --file-headers zig-out/bin/rain.exe | grep 'IMAGE_FILE_MACHINE_AMD64'
+              ;;
+            *) exit 1 ;;
+          esac
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp zig-out/bin/rain.exe "rain-$target.exe"
+          else
+            cp zig-out/bin/rain "rain-$target"
+          fi
 
-    - name: Package Rain
-      shell: bash
-      run: |
-        if [[ "${{ runner.os }}" == "Windows" ]]; then
-          cp zig-out/bin/rain.exe rain-${{ matrix.target }}.exe
-          echo "ARTIFACT_NAME=rain-${{ matrix.target }}.exe" >> $GITHUB_ENV
-          echo "ARTIFACT_PATH=rain-${{ matrix.target }}.exe" >> $GITHUB_ENV
-        else
-          cp zig-out/bin/rain rain-${{ matrix.target }}
-          echo "ARTIFACT_NAME=rain-${{ matrix.target }}" >> $GITHUB_ENV
-          echo "ARTIFACT_PATH=rain-${{ matrix.target }}" >> $GITHUB_ENV
-        fi
-
-    - name: Upload Rain artifacts
-      uses: actions/upload-artifact@v4
-      with:
-        name: rain-${{ matrix.target }}
-        path: ${{ env.ARTIFACT_PATH }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rain-${{ matrix.target }}
+          path: rain-${{ matrix.target }}*
+          if-no-files-found: error

@@ -1,47 +1,56 @@
 const std = @import("std");
-const Build = std.Build;
-const Module = Build.Module;
-const Version = std.SemanticVersion;
-
-fn getEnvOrDefault(b: *std.Build, name: []const u8, default_value: []const u8) []const u8 {
-    const v = std.process.getEnvVarOwned(b.allocator, name) catch {
-        return default_value;
-    };
-    return v;
-}
-
-const BuildOptions = struct {
-    libglyph: *Module,
-    stb: *Module,
-    term: *Module,
-    libav: ?*Module,
-    video: ?*Module,
-    img: *Module,
-    version: Version,
-    av_enabled: bool,
-};
+const Module = std.Build.Module;
 
 pub fn build(b: *std.Build) !void {
     const optimize = b.standardOptimizeOption(.{});
     const strip = b.option(bool, "strip", "Omit debug information") orelse false;
-    const target = b.standardTargetOptions(.{});
-    const dep_stb = b.dependency("stb", .{});
     const av_enabled = b.option(bool, "av", "Enable FFmpeg/AV support") orelse true;
+    const host = b.graph.host.result;
+    const x265_sve = av_enabled and host.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(host.cpu.features, .sve);
+    const target = b.standardTargetOptions(.{
+        .default_target = if (x265_sve) .{ .cpu_model = .baseline } else .{},
+    });
+    const dep_stb = b.dependency("stb", .{});
 
-    const version = try Version.parse("1.1.0");
+    const manifest = try std.zon.parse.fromSlice(struct { version: []const u8 }, b.allocator, @embedFile("build.zig.zon"), null, .{ .ignore_unknown_fields = true });
+    const version = try std.SemanticVersion.parse(manifest.version);
 
     const stb_module = b.addModule("stb", .{
         .root_source_file = b.path("vendor/stb.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     stb_module.addIncludePath(dep_stb.path(""));
     stb_module.addCSourceFile(.{ .file = b.path("vendor/stb.c") });
 
     var av_module: ?*Module = null;
     if (av_enabled) {
-        if (b.lazyDependency("ffmpeg", .{})) |ffmpeg_dep| {
-            av_module = ffmpeg_dep.module("av");
+        b.build_root.handle.access("vendor/ffmpeg/build.zig", .{}) catch |err| {
+            std.log.err("Cannot read vendor/ffmpeg/build.zig ({s}). Run `git submodule update --init --recursive` or build with `-Dav=false`.", .{@errorName(err)});
+            return err;
+        };
+        const ffmpeg_dep = b.lazyDependency("ffmpeg", .{ .target = target, .optimize = optimize }) orelse return;
+        av_module = ffmpeg_dep.module("av");
+        switch (target.result.os.tag) {
+            .macos => {
+                const ffmpeg = ffmpeg_dep.artifact("ffmpeg");
+                for (ffmpeg.root_module.include_dirs.items) |dir| {
+                    if (dir != .config_header_step) continue;
+                    const header = dir.config_header_step;
+                    if (header.values.contains("CONFIG_PIC")) header.addValues(.{ .CONFIG_PIC = true });
+                }
+                for ([_][]const u8{ "CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox" }) |framework| {
+                    av_module.?.linkFramework(framework, .{});
+                }
+            },
+            .linux => av_module.?.linkSystemLibrary("va", .{}),
+            .windows => {
+                av_module.?.linkSystemLibrary("ws2_32", .{});
+                const x264 = ffmpeg_dep.builder.dependency("libx264", .{ .target = target, .optimize = optimize });
+                x264.artifact("x264").addCSourceFile(.{ .file = x264.path("common/win32thread.c") });
+            },
+            else => {},
         }
     }
     const rescale_module = b.addModule("libglyphrescale", .{
@@ -99,26 +108,55 @@ pub fn build(b: *std.Build) !void {
         image_module.addImport("av", av_module.?);
     }
 
-    const buildOpts = &BuildOptions{
-        .libglyph = libglyph,
-        .stb = stb_module,
-        .term = term_module,
-        .img = image_module,
-        .libav = av_module,
-        .video = video_module,
-        .version = version,
-        .av_enabled = av_enabled,
-    };
+    const opts = b.addOptions();
+    opts.addOption(std.SemanticVersion, "version", version);
+    opts.addOption(bool, "av", av_enabled);
+    const build_options = opts.createModule();
 
-    try runZig(
-        buildOpts,
-        b,
-        target,
-        optimize,
-        strip,
-    );
+    const main = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+    });
+    const tests = b.createModule(.{
+        .root_source_file = b.path("src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    for ([_]*Module{ main, tests }) |root| {
+        root.addImport("build_options", build_options);
+        root.addImport("libglyph", libglyph);
+        root.addImport("libglyphimg", image_module);
+        root.addImport("libglyphterm", term_module);
+        if (video_module) |video| root.addImport("libglyphav", video);
+    }
 
-    const rain_step = b.step("rain", "Build the rain demo executable");
+    const exe = b.addExecutable(.{ .name = "glyph", .root_module = main });
+    b.installArtifact(exe);
+
+    const exe_check = b.addExecutable(.{ .name = "glyph-check", .root_module = main });
+    const check_step = b.step("check", "Check the glyph executable");
+    check_step.dependOn(&exe_check.step);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    if (b.args) |args| run_cmd.addArgs(args);
+    const run_step = b.step("run", "Run the app");
+    run_step.dependOn(&run_cmd.step);
+
+    const args = b.createModule(.{
+        .root_source_file = b.path("src/args.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const mime = b.createModule(.{
+        .root_source_file = b.path("src/mime.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const rain = b.addExecutable(.{
         .name = "rain",
         .root_source_file = b.path("bin/rain.zig"),
@@ -127,143 +165,20 @@ pub fn build(b: *std.Build) !void {
         .strip = strip,
         .link_libc = true,
     });
-    rain.root_module.addImport("libglyphterm", buildOpts.term);
-    rain.root_module.addAnonymousImport("args", .{ .root_source_file = b.path("src/args.zig") });
-    b.installArtifact(rain);
-    rain_step.dependOn(&rain.step);
-    rain_step.dependOn(&b.addInstallArtifact(rain, .{}).step);
-}
-
-fn setupExecutable(
-    self: *const BuildOptions,
-    b: *std.Build,
-    name: []const u8,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    strip: bool,
-    link_libc: bool,
-) !*std.Build.Step.Compile {
-    const exe = b.addExecutable(.{
-        .name = name,
-        .root_source_file = b.path("src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .link_libc = link_libc,
-    });
-    exe.root_module.addImport("build_options", buildOptionsModule(self, b));
-
-    exe.root_module.addImport("libglyph", self.libglyph);
-    exe.root_module.addImport("libglyphimg", self.img);
-    if (self.av_enabled) {
-        exe.root_module.addImport("libglyphav", self.video.?);
-        switch (target.result.os.tag) {
-            .macos => {
-                exe.linkFramework("CoreFoundation");
-                exe.linkFramework("CoreMedia");
-                exe.linkFramework("CoreVideo");
-                exe.linkFramework("VideoToolbox");
-            },
-            .linux => {
-                exe.linkSystemLibrary("va");
-                exe.linkSystemLibrary("cuda");
-                exe.linkSystemLibrary("cudart");
-            },
-            .windows => {
-                // nvenc uses dynamic loading on Windows, no need to link CUDA libraries
-                exe.linkSystemLibrary("ws2_32"); // Windows sockets
-            },
-            else => {},
-        }
-    }
-    exe.root_module.addImport("libglyphterm", self.term);
-
-    return exe;
-}
-
-fn setupTest(
-    self: *const BuildOptions,
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    strip: bool,
-) !*std.Build.Step.Compile {
-    const unit_test = b.addTest(.{
-        .root_source_file = b.path("src/tests.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .link_libc = true,
-    });
-    unit_test.root_module.addImport("build_options", buildOptionsModule(self, b));
-
-    unit_test.root_module.addImport("libglyph", self.libglyph);
-    unit_test.root_module.addImport("libglyphimg", self.img);
-    if (self.av_enabled) {
-        unit_test.root_module.addImport("libglyphav", self.video.?);
-    }
-    unit_test.root_module.addImport("libglyphterm", self.term);
-
-    return unit_test;
-}
-
-fn runZig(
-    self: *const BuildOptions,
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    strip: bool,
-) !void {
-    const exe = try setupExecutable(
-        self,
-        b,
-        "glyph",
-        target,
-        optimize,
-        strip,
-        true,
-    );
-
-    const exe_check = try setupExecutable(
-        self,
-        b,
-        "glyph-check",
-        target,
-        optimize,
-        strip,
-        false,
-    );
-    const check_step = b.step("check", "Run the check");
-    check_step.dependOn(&exe_check.step);
-
-    b.installArtifact(exe);
-
-    const run_cmd = b.addRunArtifact(exe);
-    run_cmd.step.dependOn(b.getInstallStep());
-
-    if (b.args) |args| run_cmd.addArgs(args);
-
-    const run_step = b.step("run", "Run the app");
-    run_step.dependOn(&run_cmd.step);
+    rain.root_module.addImport("libglyphterm", term_module);
+    rain.root_module.addImport("args", args);
+    const install_rain = b.addInstallArtifact(rain, .{});
+    b.getInstallStep().dependOn(&install_rain.step);
+    const rain_step = b.step("rain", "Build the rain demo executable");
+    rain_step.dependOn(&install_rain.step);
 
     const test_step = b.step("test", "Run unit tests");
-    const unit_tests = try setupTest(
-        self,
-        b,
-        target,
-        optimize,
-        strip,
-    );
-    const run_unit_tests = b.addRunArtifact(unit_tests);
-    test_step.dependOn(&run_unit_tests.step);
-}
-
-fn buildOptionsModule(self: *const BuildOptions, b: *std.Build) *Module {
-    var opts = b.addOptions();
-
-    opts.addOption(std.SemanticVersion, "version", self.version);
-    opts.addOption(bool, "av", self.av_enabled);
-
-    const mod = opts.createModule();
-    return mod;
+    for ([_]?*Module{
+        tests, libglyph, image_module, rescale_module,   term_module,
+        main,  mime,     args,         rain.root_module, video_module,
+    }) |maybe_root| {
+        const root = maybe_root orelse continue;
+        const unit_tests = b.addTest(.{ .root_module = root });
+        test_step.dependOn(&b.addRunArtifact(unit_tests).step);
+    }
 }

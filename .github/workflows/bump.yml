@@ -1,19 +1,21 @@
+name: Bump Homebrew formula
+
+# Releases published with GITHUB_TOKEN don't trigger release workflows.
+# Dispatch on a release tag only after Homebrew Core supports the source build.
 on:
   workflow_dispatch:
-  release:
-    types: [published]
+
+permissions:
+  contents: read
 
 jobs:
   bump:
-    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
     steps:
-      - name: Set up Homebrew
-        uses: Homebrew/actions/setup-homebrew@master
+      - uses: Homebrew/actions/setup-homebrew@adc387859055a3361ce97cd8b835d79563269a3f # 2026.12.21.1
 
-      - name: Update Homebrew formula
-        uses: dawidd6/action-homebrew-bump-formula@v3
+      - uses: dawidd6/action-homebrew-bump-formula@346ef10bbd55df1c9c70fbaa6b016d26876eefb1 # v11
         with:
-          token: ${{secrets.BREW_ACTION_TOKEN}}
-          no_fork: true
-          tap: seatedro/asciigen
-          formula: asciigen
+          token: ${{ secrets.BREW_ACTION_TOKEN }}
+          formula: glyph

@@ -2,61 +2,79 @@ name: Test
 
 on:
   pull_request:
-    branches:
-      - main
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
-    name: Build and Test on ${{ matrix.os }} (${{ matrix.arch }})
+    name: ${{ matrix.os }} (AV ${{ matrix.av }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
-          # arm
-          - os: macos-latest
-            arch: aarch64
-          - os: macos-13
-            arch: x86_64
           - os: ubuntu-24.04
-            arch: aarch64
-          # x86
-          - os: ubuntu-latest
-            arch: x86_64
-          - os: windows-latest
-            arch: x86_64
+            av: false
+          - os: ubuntu-24.04
+            av: true
+          - os: ubuntu-24.04-arm
+            av: true
+          - os: macos-15
+            av: true
+          # Intel AV requires Mach-O support in the x264 and FFmpeg forks.
+          - os: macos-15-intel
+            av: false
+          - os: windows-2025
+            av: true
 
     steps:
-    - uses: actions/checkout@v4
+      - name: Preserve repository line endings for Zig formatting
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
 
-    - name: Set up Zig
-      uses: mlugg/setup-zig@v1
-      with:
-        version: 0.14.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: ${{ matrix.av }}
 
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.14.1
+          cache-key: test-${{ matrix.os }}-${{ matrix.av }}
 
-    - name: Setup FFmpeg (macos)
-      if: runner.os == 'macOS'
-      run: brew install ffmpeg pkgconf coreutils
+      - name: Install VA-API headers
+        if: runner.os == 'Linux' && matrix.av
+        run: sudo apt-get update && sudo apt-get install -y libva-dev
 
-    - name: Setup FFmpeg (Linux)
-      if: runner.os == 'Linux'
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev pkg-config
+      - name: Check formatting
+        run: zig fmt --check .
 
-    - name: Setup FFmpeg (Windows)
-      if: runner.os == 'Windows'
-      run: |
-        choco install -y ffmpeg-shared
-        set INCLUDE=%INCLUDE%;"C:\ProgramData\chocolatey\lib\ffmpeg-shared\tools\ffmpeg-7.1-full_build-shared\include"
-        set LIB=%LIB%;"C:\ProgramData\chocolatey\lib\ffmpeg-shared\tools\ffmpeg-7.1-full_build-shared\lib"
+      - name: Build, check and test
+        shell: bash
+        run: |
+          flags=(-Dav=${{ matrix.av }} -Doptimize=ReleaseSafe)
+          if [[ "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]]; then
+            flags+=(-Dtarget=aarch64-native -Dcpu=baseline)
+          fi
+          zig build "${flags[@]}"
+          zig build check "${flags[@]}"
+          zig build test "${flags[@]}" --summary all
 
-    - name: Test
-      run: |
-        zig build --release=fast test
+      - name: Smoke test both executables
+        shell: bash
+        run: |
+          ./zig-out/bin/glyph --version
+          ./zig-out/bin/glyph -i test_img.png -o smoke.png
+          test -s smoke.png
+          ./zig-out/bin/rain --help
 
-    - name: Upload build artifacts
-      uses: actions/upload-artifact@v4
-      with:
-        name: test_output-${{ matrix.os }}-${{ matrix.arch }}
-        path: test_output/
+      - name: Diagnose macOS startup failures
+        if: failure() && runner.os == 'macOS' && hashFiles('zig-out/bin/glyph') != ''
+        run: |
+          file zig-out/bin/glyph
+          codesign --verify --verbose=4 zig-out/bin/glyph || true
+          lldb --batch -o run -k bt -k 'image list' -- ./zig-out/bin/glyph --version

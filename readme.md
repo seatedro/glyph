@@ -13,12 +13,27 @@ brew install glyph
 ```
 
 ### Build from source
+
+Use Zig **0.14.1**. The default build includes FFmpeg from a Git submodule.
+On Linux install the VA-API development headers first (`sudo apt install libva-dev`
+on Debian/Ubuntu). The CUDA toolkit isn't required.
+
 ```bash
+git clone --recursive https://github.com/seatedro/glyph.git
+cd glyph
 zig build -Doptimize=ReleaseFast
 ```
-The executable is placed at `./zig-out/bin`.
+For an existing clone, run `git submodule update --init --recursive` first.
+The executables are placed in `./zig-out/bin`.
 
-To disable compiling ffmpeg and remove the libglyphav module:
+For Nix, run `nix build` from the recursive Git checkout (Nix 2.27 or newer).
+The flake fetches the pinned Zig dependencies separately so compilation can
+run offline. When changing dependencies, refresh the `outputHash` in `flake.nix`.
+
+The x86-64 video releases require an x86-64-v2 CPU. On Intel macOS the current
+FFmpeg and x264 forks don't support the assembler format; use the image-only
+build below. This also works without submodules or VA-API headers.
+
 ```bash
 zig build -Doptimize=ReleaseFast -Dav=false
 ```
