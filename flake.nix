@@ -3,6 +3,10 @@
     self.submodules = true;
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
+    zig-overlay = {
+      url = "github:mitchellh/zig-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -10,12 +14,16 @@
       self,
       nixpkgs,
       flake-utils,
+      zig-overlay,
     }:
     flake-utils.lib.eachDefaultSystem (
       system:
       let
-        pkgs = nixpkgs.legacyPackages.${system};
-        zig = pkgs.zig_0_14;
+        pkgs = import nixpkgs {
+          inherit system;
+          overlays = [ zig-overlay.overlays.default ];
+        };
+        zig = pkgs.zigpkgs."0.14.1";
         ffmpegDeps = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.libva ];
         deps = pkgs.runCommand "glyph-zig-deps" {
           nativeBuildInputs = [ zig pkgs.cacert ];
@@ -53,6 +61,7 @@
             cp zig-out/bin/glyph $out/bin/
 
           '' + pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+            patchelf --set-interpreter "${pkgs.stdenv.cc.bintools.dynamicLinker}" $out/bin/glyph
             wrapProgram $out/bin/glyph --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath ffmpegDeps}"
           '';
         };
