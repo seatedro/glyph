@@ -76,41 +76,34 @@ pub const CoreParams = struct {
 
 pub const AsciiCharInfo = struct { start: usize, len: u8 };
 
+const default_bg = [3]u8{ 21, 9, 27 }; // Blackcurrant
+const default_fg = [3]u8{ 211, 106, 111 }; // Indian Red
+
 // -----------------------
 // CORE GLYPH FUNCTIONS
 // -----------------------
 
 pub fn initAsciiChars(allocator: std.mem.Allocator, ascii_chars: []const u8) ![]AsciiCharInfo {
+    if (ascii_chars.len == 0) return error.EmptyCharset;
+
     var char_info = std.ArrayList(AsciiCharInfo).init(allocator);
     defer char_info.deinit();
 
-    var i: usize = 0;
-    while (i < ascii_chars.len) {
-        const len = try std.unicode.utf8ByteSequenceLength(ascii_chars[i]);
-        try char_info.append(.{ .start = i, .len = @intCast(len) });
-        i += len;
+    var it = (try std.unicode.Utf8View.init(ascii_chars)).iterator();
+    while (it.nextCodepointSlice()) |char| {
+        try char_info.append(.{ .start = it.i - char.len, .len = @intCast(char.len) });
     }
 
     return char_info.toOwnedSlice();
 }
 
 pub fn selectAsciiChar(block_info: BlockInfo, args: CoreParams) []const u8 {
-    const avg_brightness: usize = @intCast(block_info.sum_brightness / block_info.pixel_count);
-    const boosted_brightness: usize = @intFromFloat(@as(f32, @floatFromInt(avg_brightness)) * args.brightness_boost);
-    const clamped_brightness = std.math.clamp(boosted_brightness, 0, 255);
+    if (blockEdgeChar(block_info, args)) |edge_char| return edge_char;
 
-    if (args.detect_edges) {
-        const avg_mag: f32 = block_info.sum_mag / @as(f32, @floatFromInt(block_info.pixel_count));
-        const avg_dir: f32 = block_info.sum_dir / @as(f32, @floatFromInt(block_info.pixel_count));
-        if (getEdgeChar(avg_mag, avg_dir, args.threshold_disabled)) |ec| {
-            return &[_]u8{ec};
-        }
-    }
+    const brightness = blockBrightness(block_info, args);
+    if (brightness == 0 or args.ascii_info.len == 0) return " ";
 
-    if (clamped_brightness == 0) return " ";
-
-    const char_index = (clamped_brightness * args.ascii_info.len) / 256;
-    const selected_char = args.ascii_info[@min(char_index, args.ascii_info.len - 1)];
+    const selected_char = args.ascii_info[brightnessToAsciiIndex(brightness, args.ascii_info.len)];
     return args.ascii_chars[selected_char.start .. selected_char.start + selected_char.len];
 }
 
@@ -118,22 +111,38 @@ fn brightnessToAsciiIndex(brightness: u8, ascii_count: usize) usize {
     return (@as(usize, brightness) * ascii_count) / 256;
 }
 
-fn buildBrightnessLUT(allocator: std.mem.Allocator, ascii_count: usize) !struct {
-    map: []u16,
-    quant: []u8,
-} {
-    var map = try allocator.alloc(u16, 256);
-    var quant = try allocator.alloc(u8, 256);
-    for (0..256) |b| {
-        const idx = brightnessToAsciiIndex(@intCast(b), ascii_count);
-        map[b] = @intCast(@min(idx, if (ascii_count == 0) 0 else ascii_count - 1));
-        const q: u32 = @as(u32, @intCast(map[b])) * (256 / @as(u32, @intCast(@max(ascii_count, 1))));
-        quant[b] = @intCast(@min(q, 255));
+fn blockBrightness(block_info: BlockInfo, args: CoreParams) u8 {
+    if (block_info.pixel_count == 0) return 0;
+    const avg: u8 = @intCast(block_info.sum_brightness / block_info.pixel_count);
+    // Color output inverts the cell color instead of the glyph.
+    const value = if (args.invert_color and !args.color) 255 - avg else avg;
+    const boosted = @as(f32, @floatFromInt(value)) * args.brightness_boost;
+    // Written so that NaN also maps to 0.
+    if (!(boosted > 0)) return 0;
+    return @intFromFloat(@min(boosted, 255));
+}
+
+fn blockEdgeChar(block_info: BlockInfo, args: CoreParams) ?[]const u8 {
+    if (!args.detect_edges or block_info.pixel_count == 0) return null;
+    const avg_mag = block_info.sum_mag / @as(f32, @floatFromInt(block_info.pixel_count));
+    const dir = std.math.atan2(block_info.sum_sin2, block_info.sum_cos2) / 2;
+    return getEdgeChar(avg_mag, dir, args.threshold_disabled);
+}
+
+fn validateChannels(img: Image) !void {
+    if (img.channels < 3) return error.UnsupportedChannels;
+}
+
+fn validateRender(img: Image, args: CoreParams) !void {
+    if (img.width == 0 or img.height == 0) return error.InvalidDimensions;
+    try validateChannels(img);
+    if (!std.math.isFinite(args.brightness_boost) or args.brightness_boost < 0) {
+        return error.InvalidBrightnessBoost;
     }
-    return .{ .map = map, .quant = quant };
 }
 
 pub fn rgbToGrayScale(allocator: std.mem.Allocator, img: Image) ![]u8 {
+    try validateChannels(img);
     const grayscale_img = try allocator.alloc(u8, img.width * img.height);
     errdefer allocator.free(grayscale_img);
 
@@ -187,39 +196,49 @@ pub fn autoBrightnessContrast(
         accumulator[i] = accumulator[i - 1] + hist[i];
     }
 
-    const max = accumulator[255];
-    const clip_hist_count = @as(usize, @intFromFloat(@as(f32, @floatFromInt(max)) * clip_hist_percent / 100.0 / 2.0));
+    const total = accumulator[255];
+    const clip_hist_count = @as(usize, @intFromFloat(@as(f32, @floatFromInt(total)) * clip_hist_percent / 100.0 / 2.0));
 
     var min_gray: usize = 0;
-    while (accumulator[min_gray] < clip_hist_count) : (min_gray += 1) {}
+    while (min_gray < 255 and accumulator[min_gray] <= clip_hist_count) : (min_gray += 1) {}
 
     var max_gray: usize = 255;
-    while (accumulator[max_gray] >= (max - clip_hist_count)) : (max_gray -= 1) {}
+    while (max_gray > 0 and accumulator[max_gray - 1] >= total - clip_hist_count) : (max_gray -= 1) {}
 
-    const alpha = 255.0 / @as(f32, @floatFromInt(max_gray - min_gray));
-    const beta = -@as(f32, @floatFromInt(min_gray)) * alpha;
+    const data = img.data[0 .. img.width * img.height * img.channels];
+    if (max_gray <= min_gray) return allocator.dupe(u8, data);
 
-    const len = img.width * img.height * img.channels;
-    var res = try allocator.alloc(u8, len);
-    for (0..len) |i| {
-        const adjusted = @as(f32, @floatFromInt(img.data[i])) * alpha + beta;
-        res[i] = @intFromFloat(std.math.clamp(adjusted, 0, 255));
+    const range = max_gray - min_gray;
+    var stretched: [256]u8 = undefined;
+    for (&stretched, 0..) |*out, level| {
+        const offset = std.math.clamp(level, min_gray, max_gray) - min_gray;
+        out.* = @intCast((offset * 255 + range / 2) / range);
     }
+
+    const res = try allocator.alloc(u8, data.len);
+    for (res, data) |*out, value| out.* = stretched[value];
 
     return res;
 }
 
+/// Keeps the kernel at a few thousand taps, already wider than most images.
+const max_sigma: f32 = 1000;
+
 pub fn gaussianKernel(allocator: std.mem.Allocator, sigma: f32) ![]f32 {
+    if (!(sigma > 0 and sigma <= max_sigma)) return error.InvalidSigma;
+
     const size: usize = @intFromFloat(6 * sigma);
     const kernel_size = if (size % 2 == 0) size + 1 else size;
     const half: f32 = @floatFromInt(kernel_size / 2);
+    // sigma * sigma underflows to 0 for tiny values, which would make the center tap 0/0.
+    const denom = @max(2 * sigma * sigma, std.math.floatMin(f32));
 
     var kernel = try allocator.alloc(f32, kernel_size);
     var sum: f32 = 0;
 
     for (0..kernel_size) |i| {
         const x = @as(f32, @floatFromInt(i)) - half;
-        kernel[i] = @exp(-(x * x) / (2 * sigma * sigma));
+        kernel[i] = @exp(-(x * x) / denom);
         sum += kernel[i];
     }
 
@@ -231,9 +250,15 @@ pub fn gaussianKernel(allocator: std.mem.Allocator, sigma: f32) ![]f32 {
     return kernel;
 }
 
+/// Index of the pixel under kernel tap `tap`, repeating the border pixel outside the image.
+fn clampedTap(center: usize, tap: usize, half: usize, len: usize) usize {
+    return @min((center + tap) -| half, len - 1);
+}
+
 pub fn applyGaussianBlur(allocator: std.mem.Allocator, img: Image, sigma: f32) ![]u8 {
     const kernel = try gaussianKernel(allocator, sigma);
     defer allocator.free(kernel);
+    const half = kernel.len / 2;
 
     var temp = try allocator.alloc(u8, img.width * img.height);
     defer allocator.free(temp);
@@ -243,13 +268,11 @@ pub fn applyGaussianBlur(allocator: std.mem.Allocator, img: Image, sigma: f32) !
     for (0..img.height) |y| {
         for (0..img.width) |x| {
             var sum: f32 = 0;
-            for (0..kernel.len) |i| {
-                const ix: i32 = @as(i32, @intCast(x)) + @as(i32, @intCast(i)) - @as(i32, @intCast(kernel.len / 2));
-                if (ix >= 0 and ix < img.width) {
-                    sum += @as(f32, @floatFromInt(img.data[y * img.width + @as(usize, @intCast(ix))])) * kernel[i];
-                }
+            for (kernel, 0..) |weight, i| {
+                const ix = clampedTap(x, i, half, img.width);
+                sum += @as(f32, @floatFromInt(img.data[y * img.width + ix])) * weight;
             }
-            temp[y * img.width + x] = @intFromFloat(sum);
+            temp[y * img.width + x] = @intFromFloat(@round(sum));
         }
     }
 
@@ -257,13 +280,11 @@ pub fn applyGaussianBlur(allocator: std.mem.Allocator, img: Image, sigma: f32) !
     for (0..img.height) |y| {
         for (0..img.width) |x| {
             var sum: f32 = 0;
-            for (0..kernel.len) |i| {
-                const iy: i32 = @as(i32, @intCast(y)) + @as(i32, @intCast(i)) - @as(i32, @intCast(kernel.len / 2));
-                if (iy >= 0 and iy < img.height) {
-                    sum += @as(f32, @floatFromInt(temp[@as(usize, @intCast(iy)) * img.width + x])) * kernel[i];
-                }
+            for (kernel, 0..) |weight, i| {
+                const iy = clampedTap(y, i, half, img.height);
+                sum += @as(f32, @floatFromInt(temp[iy * img.width + x])) * weight;
             }
-            res[y * img.width + x] = @intFromFloat(sum);
+            res[y * img.width + x] = @intFromFloat(@round(sum));
         }
     }
 
@@ -340,18 +361,21 @@ pub fn applySobelFilter(allocator: std.mem.Allocator, img: Image) !SobelFilter {
     };
 }
 
-pub fn getEdgeChar(mag: f32, dir: f32, threshold_disabled: bool) ?u8 {
+/// `dir` is the gradient direction, which is perpendicular to the edge being drawn.
+pub fn getEdgeChar(mag: f32, dir: f32, threshold_disabled: bool) ?[]const u8 {
     const threshold: f32 = 50;
     if (mag < threshold and !threshold_disabled) {
         return null;
     }
+    // A flat block has no edge to orient, whatever the threshold.
+    if (mag == 0) return null;
 
     const angle = (dir + std.math.pi) * (@as(f32, 180) / std.math.pi);
     return switch (@as(u8, @intFromFloat(@mod(angle + 22.5, 180) / 45))) {
-        0, 4 => '-',
-        1, 5 => '\\',
-        2, 6 => '|',
-        3, 7 => '/',
+        0, 4 => "|",
+        1 => "/",
+        2 => "-",
+        3 => "\\",
         else => unreachable,
     };
 }
@@ -410,11 +434,23 @@ pub fn detectEdges(allocator: std.mem.Allocator, img: Image, detect_edges: bool,
 }
 
 const BlockInfo = struct {
-    sum_brightness: u64,
-    sum_color: [3]u64,
-    pixel_count: u64,
-    sum_mag: f32,
-    sum_dir: f32,
+    sum_brightness: u64 = 0,
+    sum_color: [3]u64 = .{ 0, 0, 0 },
+    pixel_count: u64 = 0,
+    sum_mag: f32 = 0,
+    // Structure tensor: gradients weighted by squared magnitude at twice their angle, so
+    // opposite gradients on the two sides of a line add up instead of cancelling.
+    sum_cos2: f32 = 0,
+    sum_sin2: f32 = 0,
+
+    fn addEdge(self: *BlockInfo, edges: EdgeData, index: usize) void {
+        const mag = edges.magnitude[index];
+        if (mag == 0) return;
+        const double_angle = 2 * edges.direction[index];
+        self.sum_mag += mag;
+        self.sum_cos2 += mag * mag * @cos(double_angle);
+        self.sum_sin2 += mag * mag * @sin(double_angle);
+    }
 };
 pub fn calculateBlockInfo(
     img: Image,
@@ -425,7 +461,7 @@ pub fn calculateBlockInfo(
     out_h: usize,
     args: CoreParams,
 ) BlockInfo {
-    var info = BlockInfo{ .sum_brightness = 0, .sum_color = .{ 0, 0, 0 }, .pixel_count = 0, .sum_mag = 0, .sum_dir = 0 };
+    var info = BlockInfo{};
 
     const block_w = @min(args.block_size, out_w - x);
     const block_h = @min(args.block_size, out_h - y);
@@ -451,11 +487,7 @@ pub fn calculateBlockInfo(
                 info.sum_color[1] += g;
                 info.sum_color[2] += b;
             }
-            if (edge_result != null) {
-                const edge_index = iy * img.width + ix;
-                info.sum_mag += edge_result.?.magnitude[edge_index];
-                info.sum_dir += edge_result.?.direction[edge_index];
-            }
+            if (edge_result) |edges| info.addEdge(edges, iy * img.width + ix);
             info.pixel_count += 1;
             ix += 1;
         }
@@ -484,9 +516,12 @@ fn buildIntegralPlanes(allocator: std.mem.Allocator, img: Image, need_color: boo
     const h = img.height;
     const int_size = (w + 1) * (h + 1);
     var Iy = try allocator.alloc(u64, int_size);
+    errdefer allocator.free(Iy);
     @memset(Iy, 0);
     var Ir: ?[]u64 = null;
+    errdefer if (Ir) |buf| allocator.free(buf);
     var Ig: ?[]u64 = null;
+    errdefer if (Ig) |buf| allocator.free(buf);
     var Ib: ?[]u64 = null;
     if (need_color) {
         Ir = try allocator.alloc(u64, int_size);
@@ -559,7 +594,7 @@ fn calculateBlockInfoFast(
     block_h: usize,
     use_color: bool,
 ) BlockInfo {
-    var info = BlockInfo{ .sum_brightness = 0, .sum_color = .{ 0, 0, 0 }, .pixel_count = 0, .sum_mag = 0, .sum_dir = 0 };
+    var info = BlockInfo{};
     const x1 = @min(x + block_w, ip.w);
     const y1 = @min(y + block_h, ip.h);
     if (x1 <= x or y1 <= y) return info;
@@ -572,15 +607,9 @@ fn calculateBlockInfoFast(
         info.sum_color[1] = rectSum(ip.w, ip.g.?, x, y, x1, y1);
         info.sum_color[2] = rectSum(ip.w, ip.b.?, x, y, x1, y1);
     }
-    if (edge_result != null) {
-        var yy: usize = y;
-        while (yy < y1) : (yy += 1) {
-            var xx: usize = x;
-            while (xx < x1) : (xx += 1) {
-                const ei = yy * ip.w + xx;
-                info.sum_mag += edge_result.?.magnitude[ei];
-                info.sum_dir += edge_result.?.direction[ei];
-            }
+    if (edge_result) |edges| {
+        for (y..y1) |yy| {
+            for (x..x1) |xx| info.addEdge(edges, yy * ip.w + xx);
         }
     }
     return info;
@@ -606,71 +635,77 @@ fn calculateAverageColor(block_info: BlockInfo, args: CoreParams) [3]u8 {
     }
 }
 
-fn convertToAscii(
-    img: []u8,
-    w: usize,
-    h: usize,
-    x: usize,
-    y: usize,
-    glyph_mask: *const [8]u8,
-    color: [3]u8,
-    block_size: u8,
-    color_enabled: bool,
+const blank_glyph = [_]u8{0} ** 8;
+
+/// Range of the 8 glyph rows or columns drawn by output pixel `offset` of a cell. Small cells
+/// merge neighbouring rows so thin strokes survive, and large cells repeat them.
+fn glyphSpan(offset: usize, block_size: usize) struct { usize, usize } {
+    const start = offset * 8 / block_size;
+    return .{ start, @max(start + 1, (offset + 1) * 8 / block_size) };
+}
+
+const AsciiJob = struct {
+    out: []u8,
+    out_w: usize,
+    out_h: usize,
+    planes: *const IntegralPlanes,
+    edges: ?EdgeData,
     args: CoreParams,
-) !void {
-    const bm = glyph_mask;
-    const block_w = @min(block_size, w - x);
-    const block_h = @min(block_size, img.len / (w * 3) - y);
+    glyph_masks: []const [8]u8,
+    /// Glyph columns covered by each output column, with the high bit leftmost.
+    column_bits: []const u8,
 
-    // Determine foreground/background triplets
-    const background_color = if (args.bg_color != null) args.bg_color.? else [3]u8{ 21, 9, 27 }; // Blackcurrant
-    const text_color = if (args.fg_color != null) args.fg_color.? else [3]u8{ 211, 106, 111 }; // Indian Red
-    const fg: [3]u8 = if (color_enabled) color else text_color;
-    const bg: [3]u8 = if (color_enabled) .{ 0, 0, 0 } else background_color;
+    fn renderRows(self: *const AsciiJob, first_row: usize, row_count: usize, diffusion: ?*ErrorDiffusion) void {
+        const block_size: usize = self.args.block_size;
+        const levels = self.glyph_masks.len;
+        const thresholds = bayerThresholds(self.args.dither orelse .None);
 
-    // Precompute a mask to limit to visible columns (top bits are leftmost)
-    const top_mask: u8 = if (block_w >= 8) 0xFF else @as(u8, 0xFF) << @intCast(8 - block_w);
+        for (first_row..first_row + row_count) |row| {
+            const y = row * block_size;
+            var col: usize = 0;
+            while (col * block_size < self.out_w) : (col += 1) {
+                const x = col * block_size;
+                const block_w = @min(block_size, self.out_w - x);
+                const block_h = @min(block_size, self.out_h - y);
+                const block_info = calculateBlockInfoFast(self.planes, self.edges, x, y, block_w, block_h, self.args.color);
 
-    var dy: usize = 0;
-    while (dy < block_h) : (dy += 1) {
-        const img_y = y + dy;
-        if (img_y >= h) break;
+                const brightness = blockBrightness(block_info, self.args);
+                const index = if (diffusion) |d|
+                    d.quantize(col, brightness, levels)
+                else if (thresholds) |map|
+                    (@as(usize, brightness) * (levels - 1) + map[row % 16][col % 16]) / 255
+                else
+                    brightnessToAsciiIndex(brightness, levels);
 
-        const row_start = (img_y * w + x) * 3;
-        const row_end = row_start + @as(usize, block_w) * 3;
-        var row_slice = img[row_start..row_end];
+                const mask = if (blockEdgeChar(block_info, self.args)) |edge_char|
+                    &bitmap.font8x8_basic[edge_char[0]]
+                else if (brightness == 0 and index == 0)
+                    &blank_glyph
+                else
+                    &self.glyph_masks[index];
 
-        if (bg[0] == 0 and bg[1] == 0 and bg[2] == 0) {
-            @memset(row_slice, 0);
-        } else {
-            var ofs: usize = 0;
-            while (ofs < row_slice.len) : (ofs += 3) {
-                row_slice[ofs + 0] = bg[0];
-                row_slice[ofs + 1] = bg[1];
-                row_slice[ofs + 2] = bg[2];
+                self.drawGlyph(x, y, block_w, block_h, mask, calculateAverageColor(block_info, self.args));
             }
+            if (diffusion) |d| d.nextRow();
         }
+    }
 
-        const m: u8 = bm[dy] & top_mask;
-        if (m == 0) continue;
+    fn drawGlyph(self: *const AsciiJob, x: usize, y: usize, block_w: usize, block_h: usize, mask: *const [8]u8, color: [3]u8) void {
+        const fg = if (self.args.color) color else self.args.fg_color orelse default_fg;
+        const bg = if (self.args.color) [3]u8{ 0, 0, 0 } else self.args.bg_color orelse default_bg;
 
-        var col: usize = 0;
-        while (col < block_w) : (col += 1) {
-            const bit: u8 = @as(u8, 1) << @intCast(7 - col);
-            if ((m & bit) == 0) continue;
-            const start = col;
-            while (col + 1 < block_w and ((m & (@as(u8, 1) << @intCast(7 - (col + 1)))) != 0)) : (col += 1) {}
-            const end = col + 1;
-            var j: usize = start * 3;
-            const j_end = end * 3;
-            while (j < j_end) : (j += 3) {
-                row_slice[j + 0] = fg[0];
-                row_slice[j + 1] = fg[1];
-                row_slice[j + 2] = fg[2];
+        for (0..block_h) |dy| {
+            const start, const end = glyphSpan(dy, self.args.block_size);
+            var row_bits: u8 = 0;
+            for (mask[start..end]) |bits| row_bits |= bits;
+
+            const pixels = self.out[((y + dy) * self.out_w + x) * 3 ..][0 .. block_w * 3];
+            for (self.column_bits[0..block_w], 0..) |bits, dx| {
+                pixels[dx * 3 ..][0..3].* = if (row_bits & bits != 0) fg else bg;
             }
         }
     }
-}
+};
 
 pub fn generateAsciiArt(
     allocator: std.mem.Allocator,
@@ -678,47 +713,53 @@ pub fn generateAsciiArt(
     edge_result: ?EdgeData,
     args: CoreParams,
 ) ![]u8 {
-    var out_w = (img.width / args.block_size) * args.block_size;
-    var out_h = (img.height / args.block_size) * args.block_size;
+    try validateRender(img, args);
+    if (args.block_size == 0) return error.InvalidBlockSize;
+    if (args.ascii_info.len == 0) return error.EmptyCharset;
 
-    out_w = @max(out_w, 1);
-    out_h = @max(out_h, 1);
-
-    var curr_ditherr = if (args.dither != .None)
-        try allocator.alloc(u32, out_w)
-    else
-        null;
-    var next_ditherr = if (args.dither != .None)
-        try allocator.alloc(u32, out_w)
-    else
-        null;
-    defer if (curr_ditherr) |buf| allocator.free(buf);
-    defer if (next_ditherr) |buf| allocator.free(buf);
-
-    if (curr_ditherr) |buf| @memset(buf, 0);
-    if (next_ditherr) |buf| @memset(buf, 0);
+    const block_size: usize = args.block_size;
+    const out_w = @max((img.width / block_size) * block_size, 1);
+    const out_h = @max((img.height / block_size) * block_size, 1);
+    const block_rows = @max(out_h / block_size, 1);
 
     const ascii_img = try allocator.alloc(u8, out_w * out_h * 3);
+    errdefer allocator.free(ascii_img);
 
-    var glyph_masks = try allocator.alloc([8]u8, args.ascii_info.len);
+    const glyph_masks = try allocator.alloc([8]u8, args.ascii_info.len);
     defer allocator.free(glyph_masks);
-    var i_mask: usize = 0;
-    while (i_mask < args.ascii_info.len) : (i_mask += 1) {
-        const info = args.ascii_info[i_mask];
-        const slice = args.ascii_chars[info.start .. info.start + info.len];
-        glyph_masks[i_mask] = try bitmap.getCharSet(slice);
+    for (glyph_masks, args.ascii_info) |*mask, info| {
+        mask.* = try bitmap.getCharSet(args.ascii_chars[info.start .. info.start + info.len]);
     }
 
-    const lut = try buildBrightnessLUT(allocator, args.ascii_info.len);
-    defer allocator.free(lut.map);
-    defer allocator.free(lut.quant);
+    var column_bits: [255]u8 = undefined;
+    for (column_bits[0..block_size], 0..) |*bits, dx| {
+        const start, const end = glyphSpan(dx, block_size);
+        bits.* = 0;
+        for (start..end) |column| bits.* |= @as(u8, 0x80) >> @intCast(column);
+    }
 
     var ip = try buildIntegralPlanes(allocator, img, args.color);
     defer freeIntegralPlanes(allocator, &ip);
 
-    const use_parallel = args.dither == .None and (out_h / args.block_size) >= 2;
-    if (use_parallel) {
-        const blocks_per_col: usize = out_h / args.block_size;
+    const job = AsciiJob{
+        .out = ascii_img,
+        .out_w = out_w,
+        .out_h = out_h,
+        .planes = &ip,
+        .edges = edge_result,
+        .args = args,
+        .glyph_masks = glyph_masks,
+        .column_bits = &column_bits,
+    };
+
+    // Each row of error diffusion depends on the previous one, so it cannot be split up.
+    if ((args.dither orelse .None) == .FloydSteinberg) {
+        var diffusion = try ErrorDiffusion.init(allocator, @max(out_w / block_size, 1));
+        defer diffusion.deinit(allocator);
+        job.renderRows(0, block_rows, &diffusion);
+    } else if (block_rows == 1) {
+        job.renderRows(0, 1, null);
+    } else {
         var pool: std.Thread.Pool = undefined;
         try pool.init(.{ .allocator = allocator, .track_ids = false });
         defer pool.deinit();
@@ -726,145 +767,72 @@ pub fn generateAsciiArt(
         var wg: std.Thread.WaitGroup = .{};
 
         const n_jobs = @max(1, std.Thread.getCpuCount() catch 1);
-        const stripes = @min(n_jobs, blocks_per_col);
-        const blocks_per_stripe = (blocks_per_col + stripes - 1) / stripes;
+        const stripes = @min(n_jobs, block_rows);
+        const rows_per_stripe = (block_rows + stripes - 1) / stripes;
 
-        const Worker = struct {
-            fn run(
-                ascii_img_out: []u8,
-                out_w_loc: usize,
-                out_h_loc: usize,
-                ip_ptr: *const IntegralPlanes,
-                edge_res: ?EdgeData,
-                args_loc: CoreParams,
-                glyph_masks_loc: []const [8]u8,
-                lut_map: []const u16,
-                y0_blocks: usize,
-                y_blocks: usize,
-            ) void {
-                const y_start: usize = y0_blocks * args_loc.block_size;
-                const y_end: usize = @min(out_h_loc, y_start + y_blocks * args_loc.block_size);
-                var yb: usize = y_start;
-                while (yb < y_end) : (yb += args_loc.block_size) {
-                    var x: usize = 0;
-                    while (x < out_w_loc) : (x += args_loc.block_size) {
-                        const bw = @min(args_loc.block_size, out_w_loc - x);
-                        const bh = @min(args_loc.block_size, y_end - yb);
-                        const block_info = calculateBlockInfoFast(ip_ptr, edge_res, x, yb, bw, bh, args_loc.color);
-                        const avg_brightness: usize = @intCast(block_info.sum_brightness / block_info.pixel_count);
-                        const boosted: usize = @intFromFloat(@as(f32, @floatFromInt(avg_brightness)) * args_loc.brightness_boost);
-                        const clamped: u8 = @intCast(std.math.clamp(boosted, 0, 255));
-                        const idx = @min(@as(usize, lut_map[clamped]), glyph_masks_loc.len - 1);
-                        const avg_color = calculateAverageColor(block_info, args_loc);
-                        convertToAscii(ascii_img_out, out_w_loc, out_h_loc, x, yb, &glyph_masks_loc[idx], avg_color, args_loc.block_size, args_loc.color, args_loc) catch {};
-                    }
-                }
-            }
-        };
-
-        var s: usize = 0;
-        while (s < stripes) : (s += 1) {
-            const y0 = s * blocks_per_stripe;
-            if (y0 >= blocks_per_col) break;
-            const rem = blocks_per_col - y0;
-            const take = @min(blocks_per_stripe, rem);
-            pool.spawnWg(&wg, Worker.run, .{ ascii_img, out_w, out_h, &ip, edge_result, args, glyph_masks, lut.map, y0, take });
+        var first_row: usize = 0;
+        while (first_row < block_rows) : (first_row += rows_per_stripe) {
+            const row_count = @min(rows_per_stripe, block_rows - first_row);
+            pool.spawnWg(&wg, AsciiJob.renderRows, .{ &job, first_row, row_count, null });
         }
         pool.waitAndWork(&wg);
-    } else {
-        var y: usize = 0;
-        while (y < out_h) : (y += args.block_size) {
-            if (args.dither != .None) {
-                @memset(next_ditherr.?, 0);
-            }
-            var x: usize = 0;
-            while (x < out_w) : (x += args.block_size) {
-                const bw = @min(args.block_size, out_w - x);
-                const bh = @min(args.block_size, out_h - y);
-                var block_info = calculateBlockInfoFast(&ip, edge_result, x, y, bw, bh, args.color);
-
-                if (args.dither != .None) {
-                    const avg_brightness: u8 = @as(u8, @intCast(block_info.sum_brightness / block_info.pixel_count));
-                    const boosted_u32: u32 = @intCast(@min(@as(usize, @intFromFloat(@as(f32, @floatFromInt(avg_brightness)) * args.brightness_boost)), 255));
-                    const adjusted_brightness = boosted_u32 +
-                        (if (curr_ditherr) |buf| buf[x / args.block_size] else 0);
-
-                    const clamped_brightness = @as(u8, @intCast(std.math.clamp(adjusted_brightness, 0, 255)));
-                    const q = lut.quant[clamped_brightness];
-                    const closest = .{ q, @as(u32, @intCast(@as(u32, clamped_brightness) - q)) };
-                    switch (args.dither.?) {
-                        .FloydSteinberg => floydSteinberg(
-                            curr_ditherr.?,
-                            next_ditherr.?,
-                            @as(u8, @intCast(x)) / args.block_size,
-                            @as(u8, @intCast(out_w)) / args.block_size,
-                            closest[1],
-                        ),
-                        .None, .Bayer4, .Bayer8, .Bayer16 => {},
-                    }
-                    block_info.sum_brightness = @as(u64, closest[0]) * block_info.pixel_count;
-                }
-                // Non-dither or post-dither: choose glyph index
-                const avg_brightness2: usize = @intCast(block_info.sum_brightness / block_info.pixel_count);
-                const boosted2: usize = @intFromFloat(@as(f32, @floatFromInt(avg_brightness2)) * args.brightness_boost);
-                const clamped2: u8 = @intCast(std.math.clamp(boosted2, 0, 255));
-                const idx2 = @min(@as(usize, lut.map[clamped2]), glyph_masks.len - 1);
-                const avg_color = calculateAverageColor(block_info, args);
-                try convertToAscii(ascii_img, out_w, out_h, x, y, &glyph_masks[idx2], avg_color, args.block_size, args.color, args);
-            }
-
-            if (curr_ditherr != null and next_ditherr != null) {
-                const t = curr_ditherr;
-                curr_ditherr = next_ditherr;
-                next_ditherr = t;
-                if (next_ditherr) |buf| @memset(buf, 0);
-            }
-        }
     }
 
     return ascii_img;
 }
 
 //-----------------Dithering Functions-----------------------
-fn findClosestBrightness(
-    desired: u8,
-    ascii_chars: []const u8,
-    ascii_info: []const AsciiCharInfo,
-) struct { u8, u32 } {
-    const brightness = @as(u32, @intCast(desired));
 
-    const char_index = (desired * ascii_chars.len) / 256;
-    const selected_char = @min(char_index, ascii_info.len - 1);
-
-    const quantized: u32 = @as(u32, @intCast(selected_char)) * (256 / @as(u32, @intCast(ascii_info.len)));
-
-    return .{
-        @as(u8, @intCast(quantized)),
-        brightness - quantized,
-    };
-}
-
-/// Original Floyd Steinberg dithering algorithm
+/// Floyd Steinberg error diffusion for one plane of values
 /// _ X 7
 /// 3 5 1
 ///
 /// (/16)
-fn floydSteinberg(
-    curr: []u32,
-    next: []u32,
-    x: u8,
-    w: u8,
-    quant_error: u32,
-) void {
-    if (x + 1 < w) {
-        curr[x + 1] += (quant_error * 7) >> 4;
-        next[x + 1] += (quant_error) >> 4;
+const ErrorDiffusion = struct {
+    // Errors are kept in sixteenths so that splitting them loses nothing.
+    curr: []i32,
+    next: []i32,
+
+    fn init(allocator: std.mem.Allocator, width: usize) !ErrorDiffusion {
+        const curr = try allocator.alloc(i32, width);
+        errdefer allocator.free(curr);
+        const next = try allocator.alloc(i32, width);
+        @memset(curr, 0);
+        @memset(next, 0);
+        return .{ .curr = curr, .next = next };
     }
-    if (x > 0) {
-        next[x - 1] += (quant_error * 3) >> 4;
+
+    fn deinit(self: *ErrorDiffusion, allocator: std.mem.Allocator) void {
+        allocator.free(self.curr);
+        allocator.free(self.next);
     }
-    next[x] += (quant_error * 5) >> 4;
-}
+
+    fn nextRow(self: *ErrorDiffusion) void {
+        std.mem.swap([]i32, &self.curr, &self.next);
+        @memset(self.next, 0);
+    }
+
+    /// Returns the nearest of `levels` evenly spaced steps from 0 to 255, and passes the
+    /// remainder on to the neighbours of `x`.
+    fn quantize(self: *ErrorDiffusion, x: usize, value: u8, levels: usize) usize {
+        if (levels < 2) return 0;
+        const max_step: i32 = @intCast(levels - 1);
+        const wanted = @as(i32, value) + ((self.curr[x] + 8) >> 4);
+        const step = std.math.clamp(@divFloor(2 * wanted * max_step + 255, 510), 0, max_step);
+        const quant_error = wanted - @divFloor(2 * step * 255 + max_step, 2 * max_step);
+
+        if (x + 1 < self.curr.len) {
+            self.curr[x + 1] += quant_error * 7;
+            self.next[x + 1] += quant_error;
+        }
+        if (x > 0) {
+            self.next[x - 1] += quant_error * 3;
+        }
+        self.next[x] += quant_error * 5;
+
+        return @intCast(step);
+    }
+};
 
 const bayer4: [16]u8 = .{
     0,  8,  2,  10,
@@ -884,26 +852,63 @@ const bayer8: [64]u8 = .{
     42, 26, 38, 22, 41, 25, 37, 21,
 };
 
-fn bayerThreshold(x: usize, y: usize, kind: DitherType) f32 {
+const bayer16: [256]u8 = blk: {
+    @setEvalBranchQuota(2000);
+    const quadrant_offsets = [2][2]u8{ .{ 0, 3 }, .{ 2, 1 } };
+    var ranks: [256]u8 = undefined;
+    for (0..16) |y| {
+        for (0..16) |x| {
+            ranks[y * 16 + x] = 4 * bayer8[(y % 8) * 8 + x % 8] + quadrant_offsets[y / 8][x / 8];
+        }
+    }
+    break :blk ranks;
+};
+
+/// Thresholds from 0 to 254, tiled to 16x16 so that every matrix size is indexed the same way.
+const ThresholdMap = [16][16]u8;
+
+fn thresholdMap(comptime n: usize, comptime ranks: [n * n]u8) ThresholdMap {
+    @setEvalBranchQuota(2000);
+    var map: ThresholdMap = undefined;
+    for (&map, 0..) |*row, y| {
+        for (row, 0..) |*threshold, x| {
+            const rank: usize = ranks[(y % n) * n + x % n];
+            threshold.* = @intCast((2 * rank + 1) * 255 / (2 * n * n));
+        }
+    }
+    return map;
+}
+
+const bayer4_thresholds = thresholdMap(4, bayer4);
+const bayer8_thresholds = thresholdMap(8, bayer8);
+const bayer16_thresholds = thresholdMap(16, bayer16);
+
+fn bayerThresholds(kind: DitherType) ?*const ThresholdMap {
     return switch (kind) {
-        .Bayer4 => blk: {
-            const n: usize = 4;
-            const v: u8 = bayer4[(y % n) * n + (x % n)];
-            break :blk @as(f32, @floatFromInt(v)) / @as(f32, @floatFromInt(n * n));
-        },
-        .Bayer8 => blk: {
-            const n: usize = 8;
-            const v: u8 = bayer8[(y % n) * n + (x % n)];
-            break :blk @as(f32, @floatFromInt(v)) / @as(f32, @floatFromInt(n * n));
-        },
-        .Bayer16 => blk: {
-            //TODO: proper 16x16 can be added later.
-            const n: usize = 8;
-            const v: u8 = bayer8[(y % n) * n + (x % n)];
-            break :blk @as(f32, @floatFromInt(v)) / 64.0;
-        },
-        else => 0.0,
+        .Bayer4 => &bayer4_thresholds,
+        .Bayer8 => &bayer8_thresholds,
+        .Bayer16 => &bayer16_thresholds,
+        .FloydSteinberg, .None => null,
     };
+}
+
+/// Replaces each value in `row` with its dithered step from 0 to `levels - 1`.
+fn quantizeOrdered(row: []u16, thresholds: *const [16]u8, levels: u16) void {
+    const Lanes = @Vector(16, u16);
+    const max_step: Lanes = @splat(levels - 1);
+    const full: Lanes = @splat(255);
+    const threshold_lanes: Lanes = @as(@Vector(16, u8), thresholds.*);
+
+    var x: usize = 0;
+    while (x + 16 <= row.len) : (x += 16) {
+        const values: Lanes = row[x..][0..16].*;
+        row[x..][0..16].* = (values * max_step + threshold_lanes) / full;
+    }
+
+    // Tail scalar for leftover pixels
+    while (x < row.len) : (x += 1) {
+        row[x] = (row[x] * (levels - 1) + thresholds[x % 16]) / 255;
+    }
 }
 
 pub fn generatePixelDither(
@@ -911,178 +916,760 @@ pub fn generatePixelDither(
     img: Image,
     args: CoreParams,
 ) ![]u8 {
-    const out_w = img.width;
-    const out_h = img.height;
-    const out = try allocator.alloc(u8, out_w * out_h * 3);
+    try validateRender(img, args);
 
-    const levels_u8: u8 = if (args.dither_levels < 2) 2 else args.dither_levels;
-    const levels_u16: u16 = levels_u8;
-    const denom_u16: u16 = if (levels_u8 <= 1) 1 else (levels_u8 - 1);
+    const w = img.width;
+    const levels: u16 = @max(args.dither_levels, 2);
+    const dither = args.dither orelse .None;
+    // Any boost from 255 up already saturates every non-zero value.
+    const boost_q8_8: u32 = @intFromFloat(@min(args.brightness_boost, 255) * 256.0);
 
-    const boost_q8_8: u16 = @intFromFloat(@as(f32, args.brightness_boost) * 256.0);
-
-    var trow = try allocator.alloc(u8, out_w);
-    defer allocator.free(trow);
-
-    var r_row = try allocator.alloc(u16, out_w);
-    defer allocator.free(r_row);
-    var g_row = try allocator.alloc(u16, out_w);
-    defer allocator.free(g_row);
-    var b_row = try allocator.alloc(u16, out_w);
-    defer allocator.free(b_row);
-
-    const LANES: usize = 16; // tune per target
-
-    var y: usize = 0;
-    while (y < out_h) : (y += 1) {
-        var n: usize = 0;
-        var scale: u8 = 0;
-        var use_bayer8 = false;
-        switch (args.dither orelse .None) {
-            .Bayer4 => {
-                n = 4;
-                scale = 16;
-            },
-            .Bayer8 => {
-                n = 8;
-                scale = 4;
-            },
-            .Bayer16 => {
-                n = 8;
-                scale = 4;
-                use_bayer8 = true;
-            },
-            else => {
-                n = 0;
-            },
+    // Color quantizes each channel on its own; monochrome quantizes the luminance.
+    const plane_count: usize = if (args.color) 3 else 1;
+    const low = if (args.color) [3]u8{ 0, 0, 0 } else args.bg_color orelse [3]u8{ 0, 0, 0 };
+    const high = if (args.color) [3]u8{ 255, 255, 255 } else args.fg_color orelse [3]u8{ 255, 255, 255 };
+    var palette: [255][3]u8 = undefined;
+    for (palette[0..levels], 0..) |*entry, step| {
+        for (entry, low, high) |*channel, from, to| {
+            const max_step: usize = levels - 1;
+            channel.* = @intCast((from * (max_step - step) + to * step + max_step / 2) / max_step);
         }
-        if (n == 0) {
-            @memset(trow, 0);
+    }
+
+    const out = try allocator.alloc(u8, w * img.height * 3);
+    errdefer allocator.free(out);
+    const planes = try allocator.alloc(u16, w * plane_count);
+    defer allocator.free(planes);
+
+    var diffusion: [3]ErrorDiffusion = undefined;
+    var diffusion_count: usize = 0;
+    defer for (diffusion[0..diffusion_count]) |*d| d.deinit(allocator);
+    if (dither == .FloydSteinberg) {
+        while (diffusion_count < plane_count) : (diffusion_count += 1) {
+            diffusion[diffusion_count] = try ErrorDiffusion.init(allocator, w);
+        }
+    }
+
+    for (0..img.height) |y| {
+        for (0..w) |x| {
+            var rgb: [3]u16 = undefined;
+            for (&rgb, img.data[(y * w + x) * img.channels ..][0..3]) |*channel, raw| {
+                const value: u32 = if (args.invert_color) 255 - raw else raw;
+                channel.* = @intCast(@min((value * boost_q8_8) >> 8, 255));
+            }
+            if (args.color) {
+                for (rgb, 0..) |value, plane| planes[plane * w + x] = value;
+            } else {
+                planes[x] = (77 * rgb[0] + 150 * rgb[1] + 29 * rgb[2]) >> 8;
+            }
+        }
+
+        for (0..plane_count) |plane| {
+            const row = planes[plane * w ..][0..w];
+            if (dither == .FloydSteinberg) {
+                for (row, 0..) |*value, x| {
+                    value.* = @intCast(diffusion[plane].quantize(x, @intCast(value.*), levels));
+                }
+                diffusion[plane].nextRow();
+            } else if (bayerThresholds(dither)) |map| {
+                quantizeOrdered(row, &map[y % 16], levels);
+            } else {
+                for (row) |*value| value.* = @min((value.* * levels) >> 8, levels - 1);
+            }
+        }
+
+        const out_row = out[y * w * 3 ..][0 .. w * 3];
+        if (args.color) {
+            for (0..w) |x| {
+                for (0..3) |c| out_row[x * 3 + c] = palette[planes[c * w + x]][c];
+            }
         } else {
-            const ymod = y & (n - 1);
-            var xi: usize = 0;
-            var base_row: [16]u8 = undefined; // enough for 8 or 4
-            while (xi < n) : (xi += 1) {
-                const v: u8 = if (use_bayer8 or n == 8)
-                    bayer8[ymod * 8 + xi]
-                else
-                    bayer4[ymod * 4 + xi];
-                base_row[xi] = @as(u8, v * scale);
-            }
-            var xrep: usize = 0;
-            while (xrep < out_w) : (xrep += n) {
-                const take = @min(n, out_w - xrep);
-                @memcpy(trow[xrep .. xrep + take], base_row[0..take]);
-            }
-        }
-
-        var x_build: usize = 0;
-        while (x_build < out_w) : (x_build += 1) {
-            const in_idx = (y * out_w + x_build) * img.channels;
-            var r8: u16 = img.data[in_idx + 0];
-            var g8: u16 = img.data[in_idx + 1];
-            var b8: u16 = img.data[in_idx + 2];
-            if (args.invert_color) {
-                r8 = 255 - r8;
-                g8 = 255 - g8;
-                b8 = 255 - b8;
-            }
-            r_row[x_build] = @intCast(@min((@as(u32, r8) * boost_q8_8) >> 8, 255));
-            g_row[x_build] = @intCast(@min((@as(u32, g8) * boost_q8_8) >> 8, 255));
-            b_row[x_build] = @intCast(@min((@as(u32, b8) * boost_q8_8) >> 8, 255));
-        }
-
-        var x: usize = 0;
-        const x_end = out_w & ~@as(usize, LANES - 1);
-        const v_levels: @Vector(LANES, u16) = @splat(levels_u16);
-        const v_maxq: @Vector(LANES, u16) = @splat(levels_u16 - 1);
-        const v_255_u16: @Vector(LANES, u16) = @splat(255);
-        const v_denom: @Vector(LANES, u16) = @splat(denom_u16);
-        const v_half: @Vector(LANES, u16) = @splat(denom_u16 / 2);
-
-        while (x < x_end) : (x += LANES) {
-            var rv: @Vector(LANES, u16) = undefined;
-            var gv: @Vector(LANES, u16) = undefined;
-            var bv: @Vector(LANES, u16) = undefined;
-            var tv: @Vector(LANES, u16) = undefined;
-            inline for (0..LANES) |i| {
-                rv[i] = r_row[x + i];
-                gv[i] = g_row[x + i];
-                bv[i] = b_row[x + i];
-                tv[i] = trow[x + i];
-            }
-
-            if (args.color) {
-                var qr = @as(@Vector(LANES, u16), @intCast((rv * v_levels + tv) >> @as(@Vector(LANES, u4), @splat(8))));
-                var qg = @as(@Vector(LANES, u16), @intCast((gv * v_levels + tv) >> @as(@Vector(LANES, u4), @splat(8))));
-                var qb = @as(@Vector(LANES, u16), @intCast((bv * v_levels + tv) >> @as(@Vector(LANES, u4), @splat(8))));
-                // clamp to levels-1
-                qr = @min(qr, v_maxq);
-                qg = @min(qg, v_maxq);
-                qb = @min(qb, v_maxq);
-                // map to 0..255: (q*255 + denom/2)/denom
-                const rr = @divTrunc(qr * v_255_u16 + v_half, v_denom);
-                const gg = @divTrunc(qg * v_255_u16 + v_half, v_denom);
-                const bb = @divTrunc(qb * v_255_u16 + v_half, v_denom);
-                inline for (0..LANES) |i| {
-                    const out_idx = (y * out_w + (x + i)) * 3;
-                    out[out_idx + 0] = @intCast(rr[i]);
-                    out[out_idx + 1] = @intCast(gg[i]);
-                    out[out_idx + 2] = @intCast(bb[i]);
-                }
-            } else {
-                // luminance: (77*r + 150*g + 29*b) >> 8
-                const rv32: @Vector(LANES, u32) = @intCast(rv);
-                const gv32: @Vector(LANES, u32) = @intCast(gv);
-                const bv32: @Vector(LANES, u32) = @intCast(bv);
-                const y32 = (rv32 * @as(@Vector(LANES, u32), @splat(77))) +
-                    (gv32 * @as(@Vector(LANES, u32), @splat(150))) +
-                    (bv32 * @as(@Vector(LANES, u32), @splat(29)));
-                const yv: @Vector(LANES, u16) = @intCast(@as(@Vector(LANES, u16), @intCast(y32 >> @as(@Vector(LANES, u5), @splat(8)))));
-                var q = @as(@Vector(LANES, u16), @intCast((yv * v_levels + tv) >> @as(@Vector(LANES, u4), @splat(8))));
-                q = @min(q, v_maxq);
-                const vv = @divTrunc(q * v_255_u16 + v_half, v_denom);
-                inline for (0..LANES) |i| {
-                    const out_idx = (y * out_w + (x + i)) * 3;
-                    const v: u8 = @intCast(vv[i]);
-                    out[out_idx + 0] = v;
-                    out[out_idx + 1] = v;
-                    out[out_idx + 2] = v;
-                }
-            }
-        }
-
-        // Tail scalar for leftover pixels
-        while (x < out_w) : (x += 1) {
-            const t_scaled: u16 = trow[x];
-            var or_: u8 = 0;
-            var og: u8 = 0;
-            var ob: u8 = 0;
-            if (args.color) {
-                var qr: u16 = @intCast((@as(u32, r_row[x]) * @as(u32, levels_u16) + t_scaled) >> 8);
-                var qg: u16 = @intCast((@as(u32, g_row[x]) * @as(u32, levels_u16) + t_scaled) >> 8);
-                var qb: u16 = @intCast((@as(u32, b_row[x]) * @as(u32, levels_u16) + t_scaled) >> 8);
-                if (qr >= levels_u16) qr = levels_u16 - 1;
-                if (qg >= levels_u16) qg = levels_u16 - 1;
-                if (qb >= levels_u16) qb = levels_u16 - 1;
-                or_ = @intCast((@as(u32, qr) * 255 + (denom_u16 / 2)) / denom_u16);
-                og = @intCast((@as(u32, qg) * 255 + (denom_u16 / 2)) / denom_u16);
-                ob = @intCast((@as(u32, qb) * 255 + (denom_u16 / 2)) / denom_u16);
-            } else {
-                const y8s: u16 = @intCast(((77 * r_row[x] + 150 * g_row[x] + 29 * b_row[x]) >> 8) & 0xFF);
-                var q: u16 = @intCast((@as(u32, y8s) * @as(u32, levels_u16) + t_scaled) >> 8);
-                if (q >= levels_u16) q = levels_u16 - 1;
-                const v: u8 = @intCast((@as(u32, q) * 255 + (denom_u16 / 2)) / denom_u16);
-                or_ = v;
-                og = v;
-                ob = v;
-            }
-            const out_idx = (y * out_w + x) * 3;
-            out[out_idx + 0] = or_;
-            out[out_idx + 1] = og;
-            out[out_idx + 2] = ob;
+            for (planes, 0..) |step, x| out_row[x * 3 ..][0..3].* = palette[step];
         }
     }
 
     return out;
+}
+
+test {
+    _ = bitmap;
+}
+
+const testing = std.testing;
+const test_ramp = " .:coPO?@#";
+
+fn testParams(ascii_chars: []const u8, ascii_info: []AsciiCharInfo) CoreParams {
+    return .{
+        .input = "",
+        .output = null,
+        .color = false,
+        .invert_color = false,
+        .scale = 1,
+        .brightness_boost = 1,
+        .auto_adjust = false,
+        .ascii_chars = ascii_chars,
+        .ascii_info = ascii_info,
+        .block_size = 8,
+        .stretched = false,
+        .output_type = .Image,
+        .detect_edges = false,
+        .threshold_disabled = false,
+        .sigma1 = 0.5,
+        .sigma2 = 1.0,
+        .frame_rate = null,
+        .ffmpeg_options = std.StringHashMap([]const u8).init(testing.allocator),
+        .keep_audio = false,
+        .codec = null,
+        .dither = .None,
+        .bg_color = .{ 0, 0, 0 },
+        .fg_color = .{ 255, 255, 255 },
+    };
+}
+
+fn testImage(width: usize, height: usize, context: anytype, comptime gray: fn (@TypeOf(context), usize, usize) u8) !Image {
+    const data = try testing.allocator.alloc(u8, width * height * 3);
+    for (0..height) |y| {
+        for (0..width) |x| @memset(data[(y * width + x) * 3 ..][0..3], gray(context, x, y));
+    }
+    return .{ .data = data, .width = width, .height = height, .channels = 3 };
+}
+
+fn solidImage(width: usize, height: usize, value: u8) !Image {
+    return testImage(width, height, value, struct {
+        fn gray(v: u8, _: usize, _: usize) u8 {
+            return v;
+        }
+    }.gray);
+}
+
+fn gradientImage(width: usize, height: usize) !Image {
+    return testImage(width, height, width, struct {
+        fn gray(w: usize, x: usize, _: usize) u8 {
+            return @intCast(x * 255 / (w - 1));
+        }
+    }.gray);
+}
+
+fn mean(values: []const u8) f64 {
+    var sum: u64 = 0;
+    for (values) |value| sum += value;
+    return @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(values.len));
+}
+
+/// Glyph rows of the 8x8 cell at `col`, `row` in a render on a black background.
+fn cellGlyph(out: []const u8, width: usize, col: usize, row: usize) [8]u8 {
+    var glyph: [8]u8 = undefined;
+    for (&glyph, 0..) |*bits, dy| {
+        bits.* = 0;
+        for (0..8) |dx| {
+            const lit = out[((row * 8 + dy) * width + col * 8 + dx) * 3] != 0;
+            bits.* = (bits.* << 1) | @intFromBool(lit);
+        }
+    }
+    return glyph;
+}
+
+fn expectCell(char: []const u8, out: []const u8, width: usize, col: usize, row: usize) !void {
+    try testing.expectEqual(try bitmap.getCharSet(char), cellGlyph(out, width, col, row));
+}
+
+fn expectSolidCells(char: []const u8, out: []const u8, width: usize, height: usize) !void {
+    for (0..height / 8) |row| {
+        for (0..width / 8) |col| try expectCell(char, out, width, col, row);
+    }
+}
+
+fn renderSolid(value: u8, args: CoreParams) ![]u8 {
+    const img = try solidImage(64, 64, value);
+    defer testing.allocator.free(img.data);
+    return generateAsciiArt(testing.allocator, img, null, args);
+}
+
+fn freeEdges(allocator: std.mem.Allocator, edges: EdgeData) void {
+    allocator.free(edges.grayscale);
+    allocator.free(edges.magnitude);
+    allocator.free(edges.direction);
+}
+
+test "getEdgeChar - draws perpendicular to the gradient" {
+    const pi = std.math.pi;
+    for ([_]struct { f32, []const u8 }{
+        .{ 0, "|" },               .{ pi, "|" },         .{ -pi, "|" },
+        .{ pi / 2.0, "-" },        .{ -pi / 2.0, "-" },  .{ pi / 4.0, "/" },
+        .{ -3.0 * pi / 4.0, "/" }, .{ -pi / 4.0, "\\" }, .{ 3.0 * pi / 4.0, "\\" },
+    }) |case| {
+        try testing.expectEqualStrings(case[1], getEdgeChar(100, case[0], false).?);
+    }
+    try testing.expectEqual(null, getEdgeChar(49, 0, false));
+    try testing.expectEqualStrings("|", getEdgeChar(1, 0, true).?);
+    try testing.expectEqual(null, getEdgeChar(0, 0, true));
+}
+
+const EdgeShape = enum { vertical, horizontal, slash, backslash };
+const EdgePattern = struct {
+    shape: EdgeShape,
+    line: bool,
+
+    fn gray(self: EdgePattern, x: usize, y: usize) u8 {
+        const size = 96;
+        const distance: usize, const middle: usize = switch (self.shape) {
+            .vertical => .{ x, 44 },
+            .horizontal => .{ y, 44 },
+            .slash => .{ x + y, size },
+            .backslash => .{ x + size - y, size },
+        };
+        const lit = if (self.line) distance >= middle and distance < middle + 3 else distance >= middle;
+        return if (lit) 255 else 0;
+    }
+};
+
+test "edges - steps and lines use the matching character in raster and text" {
+    for (std.enums.values(EdgeShape)) |shape| {
+        for ([_]bool{ false, true }) |line| {
+            const img = try testImage(96, 96, EdgePattern{ .shape = shape, .line = line }, EdgePattern.gray);
+            defer testing.allocator.free(img.data);
+
+            const info = try initAsciiChars(testing.allocator, " .");
+            defer testing.allocator.free(info);
+            var args = testParams(" .", info);
+            args.detect_edges = true;
+            args.sigma1 = 1;
+            args.sigma2 = 3;
+
+            const edges = (try detectEdges(testing.allocator, img, true, args.sigma1, args.sigma2)).?;
+            defer freeEdges(testing.allocator, edges);
+            const out = try generateAsciiArt(testing.allocator, img, edges, args);
+            defer testing.allocator.free(out);
+
+            const expected: []const u8 = switch (shape) {
+                .vertical => "|",
+                .horizontal => "-",
+                .slash => "/",
+                .backslash => "\\",
+            };
+            var count: usize = 0;
+            for (0..12) |row| {
+                for (0..12) |col| {
+                    const block = calculateBlockInfo(img, edges, col * 8, row * 8, 96, 96, args);
+                    const char = selectAsciiChar(block, args);
+                    try expectCell(char, out, 96, col, row);
+                    if (std.mem.indexOfAny(u8, char, "-|/\\") == null) continue;
+                    try testing.expectEqualStrings(expected, char);
+                    count += 1;
+                }
+            }
+            try testing.expect(count >= 10);
+        }
+    }
+}
+
+test "edges - drawn only when enabled, including while diffusing errors" {
+    const img = try testImage(96, 96, EdgePattern{ .shape = .slash, .line = false }, EdgePattern.gray);
+    defer testing.allocator.free(img.data);
+    const info = try initAsciiChars(testing.allocator, " .");
+    defer testing.allocator.free(info);
+    var args = testParams(" .", info);
+    const edges = (try detectEdges(testing.allocator, img, true, 1, 3)).?;
+    defer freeEdges(testing.allocator, edges);
+
+    const plain = try generateAsciiArt(testing.allocator, img, edges, args);
+    defer testing.allocator.free(plain);
+    args.detect_edges = true;
+    args.dither = .FloydSteinberg;
+    const dithered = try generateAsciiArt(testing.allocator, img, edges, args);
+    defer testing.allocator.free(dithered);
+
+    var count: usize = 0;
+    for (0..12) |row| {
+        for (0..12) |col| {
+            const char = selectAsciiChar(calculateBlockInfo(img, edges, col * 8, row * 8, 96, 96, args), args);
+            if (!std.mem.eql(u8, char, "/")) continue;
+            try expectCell("/", dithered, 96, col, row);
+            try testing.expect(!std.meta.eql(try bitmap.getCharSet("/"), cellGlyph(plain, 96, col, row)));
+            count += 1;
+        }
+    }
+    try testing.expect(count >= 10);
+}
+
+test "edges - flat images have none, even with the threshold disabled" {
+    for ([_]u8{ 0, 128, 255 }) |value| {
+        const img = try solidImage(64, 64, value);
+        defer testing.allocator.free(img.data);
+        const edges = (try detectEdges(testing.allocator, img, true, 0.5, 3)).?;
+        defer freeEdges(testing.allocator, edges);
+        for (edges.magnitude) |mag| try testing.expectEqual(0, mag);
+
+        const info = try initAsciiChars(testing.allocator, test_ramp);
+        defer testing.allocator.free(info);
+        var args = testParams(test_ramp, info);
+        args.detect_edges = true;
+        args.threshold_disabled = true;
+        const char = selectAsciiChar(calculateBlockInfo(img, edges, 0, 0, 64, 64, args), args);
+        try testing.expectEqual(null, std.mem.indexOfAny(u8, char, "-|/\\"));
+    }
+}
+
+test "gaussianKernel - validates sigma" {
+    for ([_]f32{ 0, -1, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), 1e10, 1e30 }) |sigma| {
+        try testing.expectError(error.InvalidSigma, gaussianKernel(testing.allocator, sigma));
+    }
+    for ([_]f32{ std.math.floatTrueMin(f32), 1e-30, 1e-3, 0.5, 1, 20, max_sigma }) |sigma| {
+        const kernel = try gaussianKernel(testing.allocator, sigma);
+        defer testing.allocator.free(kernel);
+        var sum: f32 = 0;
+        for (kernel) |weight| sum += weight;
+        try testing.expectApproxEqAbs(1, sum, 1e-3);
+        try testing.expectEqual(1, kernel.len % 2);
+    }
+}
+
+test "applyGaussianBlur - keeps flat images flat up to the border" {
+    const data = try testing.allocator.alloc(u8, 9 * 7);
+    defer testing.allocator.free(data);
+    for ([_]u8{ 1, 128, 255 }) |value| {
+        @memset(data, value);
+        for ([_]f32{ 0.5, 1, 3, 40 }) |sigma| {
+            const res = try applyGaussianBlur(testing.allocator, .{ .data = data, .width = 9, .height = 7, .channels = 1 }, sigma);
+            defer testing.allocator.free(res);
+            try testing.expectEqualSlices(u8, data, res);
+        }
+    }
+}
+
+test "initAsciiChars - rejects empty and invalid charsets" {
+    const allocator = testing.allocator;
+    try testing.expectError(error.EmptyCharset, initAsciiChars(allocator, ""));
+    try testing.expectError(error.InvalidUtf8, initAsciiChars(allocator, "ab\xe2\x96"));
+    try testing.expectError(error.InvalidUtf8, initAsciiChars(allocator, "\xff"));
+
+    const info = try initAsciiChars(allocator, ".█#");
+    defer allocator.free(info);
+    try testing.expectEqualSlices(AsciiCharInfo, &.{
+        .{ .start = 0, .len = 1 },
+        .{ .start = 1, .len = 3 },
+        .{ .start = 4, .len = 1 },
+    }, info);
+}
+
+test "render - rejects inputs it cannot draw" {
+    const allocator = testing.allocator;
+    const info = try initAsciiChars(allocator, test_ramp);
+    defer allocator.free(info);
+    const args = testParams(test_ramp, info);
+    var pixels = [_]u8{128} ** (16 * 16 * 3);
+    const img = Image{ .data = &pixels, .width = 16, .height = 16, .channels = 3 };
+
+    var bad = args;
+    bad.block_size = 0;
+    try testing.expectError(error.InvalidBlockSize, generateAsciiArt(allocator, img, null, bad));
+
+    bad = args;
+    bad.ascii_info = &.{};
+    try testing.expectError(error.EmptyCharset, generateAsciiArt(allocator, img, null, bad));
+
+    for ([_]f32{ -1, std.math.nan(f32), std.math.inf(f32) }) |boost| {
+        bad = args;
+        bad.brightness_boost = boost;
+        try testing.expectError(error.InvalidBrightnessBoost, generateAsciiArt(allocator, img, null, bad));
+        try testing.expectError(error.InvalidBrightnessBoost, generatePixelDither(allocator, img, bad));
+        _ = selectAsciiChar(calculateBlockInfo(img, null, 0, 0, 16, 16, bad), bad);
+    }
+
+    for ([_]usize{ 1, 2 }) |channels| {
+        const narrow = Image{ .data = pixels[0 .. 16 * 16 * channels], .width = 16, .height = 16, .channels = channels };
+        try testing.expectError(error.UnsupportedChannels, rgbToGrayScale(allocator, narrow));
+        try testing.expectError(error.UnsupportedChannels, autoBrightnessContrast(allocator, narrow, 1));
+        try testing.expectError(error.UnsupportedChannels, detectEdges(allocator, narrow, true, 0.5, 1));
+        try testing.expectError(error.UnsupportedChannels, generateAsciiArt(allocator, narrow, null, args));
+        try testing.expectError(error.UnsupportedChannels, generatePixelDither(allocator, narrow, args));
+    }
+
+    const empty = Image{ .data = &.{}, .width = 0, .height = 0, .channels = 3 };
+    try testing.expectError(error.InvalidDimensions, generateAsciiArt(allocator, empty, null, args));
+    try testing.expectError(error.InvalidDimensions, generatePixelDither(allocator, empty, args));
+    const adjusted = try autoBrightnessContrast(allocator, empty, 1);
+    defer allocator.free(adjusted);
+    try testing.expectEqual(0, adjusted.len);
+}
+
+test "render - a null dither is the same as none" {
+    const allocator = testing.allocator;
+    const info = try initAsciiChars(allocator, test_ramp);
+    defer allocator.free(info);
+    const img = try gradientImage(64, 32);
+    defer allocator.free(img.data);
+
+    inline for (.{ RenderType.Ascii, RenderType.Pixels }) |mode| {
+        var results: [2][]u8 = undefined;
+        for (&results, [_]?DitherType{ null, .None }) |*result, dither| {
+            var args = testParams(test_ramp, info);
+            args.dither = dither;
+            result.* = if (mode == .Ascii)
+                try generateAsciiArt(allocator, img, null, args)
+            else
+                try generatePixelDither(allocator, img, args);
+        }
+        defer for (results) |result| allocator.free(result);
+        try testing.expectEqualSlices(u8, results[0], results[1]);
+    }
+}
+
+test "autoBrightnessContrast - solid images are unchanged" {
+    for ([_]usize{ 8, 64 }) |size| {
+        for ([_]u8{ 0, 128, 255 }) |value| {
+            const img = try solidImage(size, size, value);
+            defer testing.allocator.free(img.data);
+            const res = try autoBrightnessContrast(testing.allocator, img, 1);
+            defer testing.allocator.free(res);
+            try testing.expectEqualSlices(u8, img.data, res);
+        }
+    }
+}
+
+test "autoBrightnessContrast - stretches the darkest and lightest levels" {
+    for ([_][2]u8{ .{ 50, 51 }, .{ 40, 200 }, .{ 0, 255 } }) |levels| {
+        const img = try testImage(64, 64, levels, struct {
+            fn gray(pair: [2]u8, x: usize, _: usize) u8 {
+                return pair[x % 2];
+            }
+        }.gray);
+        defer testing.allocator.free(img.data);
+        const res = try autoBrightnessContrast(testing.allocator, img, 1);
+        defer testing.allocator.free(res);
+        for (0..64) |x| try testing.expectEqual(@as(u8, if (x % 2 == 0) 0 else 255), res[x * 3]);
+    }
+}
+
+test "generateAsciiArt - glyphs scale with the block size" {
+    const allocator = testing.allocator;
+    for ([_][]const u8{ "#", ".", "-", "|", "▌" }) |char| {
+        const info = try initAsciiChars(allocator, char);
+        defer allocator.free(info);
+        const glyph = try bitmap.getCharSet(char);
+
+        for ([_]u8{ 1, 3, 4, 5, 7, 8, 9, 16, 255 }) |block_size| {
+            const size = @as(usize, block_size) * 2;
+            const img = try solidImage(size, size, 255);
+            defer allocator.free(img.data);
+            var args = testParams(char, info);
+            args.block_size = block_size;
+            const out = try generateAsciiArt(allocator, img, null, args);
+            defer allocator.free(out);
+            try testing.expectEqual(size * size * 3, out.len);
+
+            if (block_size >= 8) {
+                for (0..size) |y| {
+                    for (0..size) |x| {
+                        const row = glyph[(y % block_size) * 8 / block_size];
+                        const bit = @as(u8, 0x80) >> @intCast((x % block_size) * 8 / block_size);
+                        try testing.expectEqual(row & bit != 0, out[(y * size + x) * 3] != 0);
+                    }
+                }
+            } else {
+                try testing.expect(mean(out) > 0);
+            }
+        }
+    }
+}
+
+test "generateAsciiArt - Floyd-Steinberg covers wide images" {
+    const allocator = testing.allocator;
+    const info = try initAsciiChars(allocator, " █");
+    defer allocator.free(info);
+    var args = testParams(" █", info);
+    args.dither = .FloydSteinberg;
+
+    for ([_]usize{ 248, 256, 640, 2048 }) |width| {
+        const img = try gradientImage(width, 128);
+        defer allocator.free(img.data);
+        const out = try generateAsciiArt(allocator, img, null, args);
+        defer allocator.free(out);
+
+        // Each quarter of the gradient keeps its average brightness.
+        for (0..4) |quarter| {
+            var sum_in: f64 = 0;
+            var sum_out: f64 = 0;
+            for (0..128) |y| {
+                const start = (y * width + quarter * width / 4) * 3;
+                sum_in += mean(img.data[start..][0 .. width / 4 * 3]);
+                sum_out += mean(out[start..][0 .. width / 4 * 3]);
+            }
+            try testing.expectApproxEqAbs(sum_in / 128, sum_out / 128, 12);
+        }
+    }
+}
+
+test "generateAsciiArt - dithering keeps exact levels and boosts once" {
+    const allocator = testing.allocator;
+    const chars = " .:oO#";
+    const info = try initAsciiChars(allocator, chars);
+    defer allocator.free(info);
+
+    for ([_]DitherType{ .FloydSteinberg, .Bayer4, .Bayer8, .Bayer16 }) |dither| {
+        var args = testParams(chars, info);
+        args.dither = dither;
+        // Six glyphs sit exactly 51 levels apart, so these have no error to dither.
+        for (0..chars.len) |i| {
+            const out = try renderSolid(@intCast(i * 51), args);
+            defer allocator.free(out);
+            try expectSolidCells(chars[i..][0..1], out, 64, 64);
+        }
+
+        args.brightness_boost = 2;
+        const boosted = try renderSolid(60, args);
+        defer allocator.free(boosted);
+        args.brightness_boost = 1;
+        const reference = try renderSolid(120, args);
+        defer allocator.free(reference);
+        try testing.expectEqualSlices(u8, reference, boosted);
+    }
+}
+
+test "generateAsciiArt - Bayer matrices differ and keep the mean brightness" {
+    const allocator = testing.allocator;
+    const info = try initAsciiChars(allocator, " █");
+    defer allocator.free(info);
+    // Not every level needs the extra ranks of a 16x16 matrix, but this one does.
+    const img = try solidImage(256, 256, 102);
+    defer allocator.free(img.data);
+
+    var outputs: [3][]u8 = undefined;
+    var done: usize = 0;
+    defer for (outputs[0..done]) |out| allocator.free(out);
+    for ([_]DitherType{ .Bayer4, .Bayer8, .Bayer16 }) |dither| {
+        var args = testParams(" █", info);
+        args.dither = dither;
+        outputs[done] = try generateAsciiArt(allocator, img, null, args);
+        done += 1;
+        try testing.expectApproxEqAbs(102, mean(outputs[done - 1]), 10);
+    }
+    try testing.expect(!std.mem.eql(u8, outputs[0], outputs[1]));
+    try testing.expect(!std.mem.eql(u8, outputs[1], outputs[2]));
+}
+
+test "generateAsciiArt - invert flips the glyph only without color" {
+    const allocator = testing.allocator;
+    const info = try initAsciiChars(allocator, test_ramp);
+    defer allocator.free(info);
+    var args = testParams(test_ramp, info);
+    args.invert_color = true;
+
+    const img = try solidImage(64, 64, 30);
+    defer allocator.free(img.data);
+    const mono = try generateAsciiArt(allocator, img, null, args);
+    defer allocator.free(mono);
+    try expectSolidCells("@", mono, 64, 64);
+    try testing.expectEqualStrings("@", selectAsciiChar(calculateBlockInfo(img, null, 0, 0, 64, 64, args), args));
+
+    args.color = true;
+    const color = try generateAsciiArt(allocator, img, null, args);
+    defer allocator.free(color);
+    try expectSolidCells(".", color, 64, 64);
+    try testing.expectEqual(225, std.mem.max(u8, color));
+}
+
+test "generateAsciiArt - zero brightness is blank in raster and text" {
+    const allocator = testing.allocator;
+    for ([_][]const u8{ ".", ".#", test_ramp }) |chars| {
+        const info = try initAsciiChars(allocator, chars);
+        defer allocator.free(info);
+        for ([_]DitherType{ .None, .FloydSteinberg, .Bayer8 }) |dither| {
+            var args = testParams(chars, info);
+            args.dither = dither;
+            const out = try renderSolid(0, args);
+            defer allocator.free(out);
+            try expectSolidCells(" ", out, 64, 64);
+            const last = try renderSolid(255, args);
+            defer allocator.free(last);
+            try expectSolidCells(chars[chars.len - 1 ..], last, 64, 64);
+        }
+        const args = testParams(chars, info);
+        const black = try solidImage(8, 8, 0);
+        defer allocator.free(black.data);
+        try testing.expectEqualStrings(" ", selectAsciiChar(calculateBlockInfo(black, null, 0, 0, 8, 8, args), args));
+    }
+}
+
+test "bayer16 - has 256 distinct ranks and a period of 16" {
+    var seen = [_]bool{false} ** 256;
+    for (bayer16) |rank| {
+        try testing.expect(!seen[rank]);
+        seen[rank] = true;
+    }
+
+    var args = testParams("", &.{});
+    args.dither = .Bayer16;
+    const img = try solidImage(48, 48, 102);
+    defer testing.allocator.free(img.data);
+    const out = try generatePixelDither(testing.allocator, img, args);
+    defer testing.allocator.free(out);
+    var shifted_by_8 = false;
+    for (0..32) |y| {
+        for (0..32) |x| {
+            const here = out[(y * 48 + x) * 3];
+            try testing.expectEqual(here, out[(y * 48 + x + 16) * 3]);
+            try testing.expectEqual(here, out[((y + 16) * 48 + x) * 3]);
+            if (here != out[(y * 48 + x + 8) * 3]) shifted_by_8 = true;
+        }
+    }
+    try testing.expect(shifted_by_8);
+}
+
+test "generatePixelDither - keeps the mean brightness" {
+    for ([_]DitherType{ .FloydSteinberg, .Bayer4, .Bayer8, .Bayer16 }) |dither| {
+        for ([_]bool{ false, true }) |color| {
+            for ([_]u8{ 2, 3, 4, 16, 255 }) |levels| {
+                for ([_]u8{ 0, 1, 32, 64, 96, 128, 192, 254, 255 }) |value| {
+                    const img = try solidImage(64, 64, value);
+                    defer testing.allocator.free(img.data);
+                    var args = testParams("", &.{});
+                    args.dither = dither;
+                    args.dither_levels = levels;
+                    args.color = color;
+                    const out = try generatePixelDither(testing.allocator, img, args);
+                    defer testing.allocator.free(out);
+                    // A 4x4 matrix can only hold 16 steps between two levels.
+                    const tolerance: f64 = if (dither == .Bayer4) 9 else 3;
+                    try testing.expectApproxEqAbs(@as(f64, @floatFromInt(value)), mean(out), tolerance);
+                }
+            }
+        }
+    }
+}
+
+test "quantizeOrdered - vector and scalar paths agree" {
+    var levels: u16 = 2;
+    while (levels <= 255) : (levels += 1) {
+        for ([_]DitherType{ .Bayer4, .Bayer8, .Bayer16 }) |kind| {
+            for (bayerThresholds(kind).?) |*thresholds| {
+                var vector: [256]u16 = undefined;
+                for (&vector, 0..) |*value, i| value.* = @intCast(i);
+                quantizeOrdered(&vector, thresholds, levels);
+                for (vector, 0..) |step, i| {
+                    // A single-element row always takes the scalar path.
+                    var scalar = [_]u16{@intCast(i)};
+                    var threshold = [_]u8{thresholds[i % 16]} ** 16;
+                    quantizeOrdered(&scalar, &threshold, levels);
+                    try testing.expectEqual(scalar[0], step);
+                    try testing.expect(step < levels);
+                }
+            }
+        }
+    }
+}
+
+test "generatePixelDither - monochrome blends from bg to fg" {
+    const allocator = testing.allocator;
+    const img = try gradientImage(64, 4);
+    defer allocator.free(img.data);
+    const red = [3]u8{ 255, 0, 0 };
+    const blue = [3]u8{ 0, 0, 255 };
+
+    for ([_]?DitherType{ .None, .Bayer8, .FloydSteinberg }) |dither| {
+        var args = testParams("", &.{});
+        args.dither = dither;
+        args.dither_levels = 3;
+        args.fg_color = red;
+        args.bg_color = blue;
+        const out = try generatePixelDither(allocator, img, args);
+        defer allocator.free(out);
+        try testing.expectEqual(blue, out[0..3].*);
+        try testing.expectEqual(red, out[63 * 3 ..][0..3].*);
+        var saw_middle = false;
+        for (0..64) |x| {
+            const px = out[x * 3 ..][0..3].*;
+            if (std.meta.eql(px, .{ 128, 0, 128 })) {
+                saw_middle = true;
+            } else {
+                try testing.expect(std.meta.eql(px, red) or std.meta.eql(px, blue));
+            }
+        }
+        try testing.expect(saw_middle);
+    }
+
+    var args = testParams("", &.{});
+    args.fg_color = null;
+    args.bg_color = null;
+    const out = try generatePixelDither(allocator, img, args);
+    defer allocator.free(out);
+    try testing.expectEqual([3]u8{ 0, 0, 0 }, out[0..3].*);
+    try testing.expectEqual([3]u8{ 255, 255, 255 }, out[63 * 3 ..][0..3].*);
+}
+
+test "brightness boost - large values saturate" {
+    const allocator = testing.allocator;
+    const info = try initAsciiChars(allocator, test_ramp);
+    defer allocator.free(info);
+    for ([_]f32{ 255, 256, 1e10, std.math.floatMax(f32) }) |boost| {
+        var args = testParams(test_ramp, info);
+        args.brightness_boost = boost;
+        const ascii = try renderSolid(1, args);
+        defer allocator.free(ascii);
+        try expectSolidCells("#", ascii, 64, 64);
+
+        for ([_]u8{ 0, 1 }) |value| {
+            const img = try solidImage(20, 2, value);
+            defer allocator.free(img.data);
+            const out = try generatePixelDither(allocator, img, args);
+            defer allocator.free(out);
+            for (out) |channel| try testing.expectEqual(value * 255, channel);
+        }
+    }
+}
+
+fn renderEverything(allocator: std.mem.Allocator, img: Image, args: CoreParams) !void {
+    const info = try initAsciiChars(allocator, test_ramp);
+    defer allocator.free(info);
+    var params = args;
+    params.ascii_info = info;
+
+    const adjusted = try autoBrightnessContrast(allocator, img, 1);
+    defer allocator.free(adjusted);
+    const edges = (try detectEdges(allocator, img, true, 0.5, 1)).?;
+    defer freeEdges(allocator, edges);
+    const ascii = try generateAsciiArt(allocator, img, edges, params);
+    defer allocator.free(ascii);
+    const pixels = try generatePixelDither(allocator, img, params);
+    defer allocator.free(pixels);
+}
+
+test "rendering - failed allocations do not leak" {
+    // One block row keeps this on the sequential path, so every allocation is counted.
+    const img = try gradientImage(32, 8);
+    defer testing.allocator.free(img.data);
+    for ([_]DitherType{ .None, .FloydSteinberg }) |dither| {
+        for ([_]bool{ false, true }) |color| {
+            var args = testParams(test_ramp, &.{});
+            args.dither = dither;
+            args.color = color;
+            args.detect_edges = true;
+            try testing.checkAllAllocationFailures(testing.allocator, renderEverything, .{ img, args });
+        }
+    }
+}
+
+test "rendering - failed allocations do not leak with a thread pool" {
+    const img = try gradientImage(32, 32);
+    defer testing.allocator.free(img.data);
+    var args = testParams(test_ramp, &.{});
+    args.color = true;
+
+    // The pool runs a job inline when it cannot allocate it, so success is also fine here.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        renderEverything(failing.allocator(), img, args) catch |err| switch (err) {
+            error.OutOfMemory => {},
+            else => return err,
+        };
+        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) break;
+    }
+}
+
+test "generateAsciiArt - an unsupported glyph does not leak" {
+    const info = try initAsciiChars(testing.allocator, ".é");
+    defer testing.allocator.free(info);
+    try testing.expectError(error.InvalidChar, renderSolid(255, testParams(".é", info)));
 }
