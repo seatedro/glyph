@@ -4,12 +4,20 @@ const core = @import("libglyph");
 const term = @import("libglyphterm");
 const ffmpeg = @import("av");
 const av = ffmpeg.c;
-const stb = @import("stb");
 const Thread = std.Thread;
 const Mutex = Thread.Mutex;
 const Condition = Thread.Condition;
 const log = std.log.scoped(.video);
 
+/// Playback buffers this many seconds of frames, up to max_buffered_frames.
+const buffer_seconds = 2;
+const max_buffered_frames = 240;
+
+/// Terminal rows playback leaves free for the stats line.
+const reserved_rows = 4;
+
+/// Bounded queue between the decoding thread and the rendering thread.
+/// Queued frames own a `data` slice allocated with the buffer's allocator.
 pub fn FrameBuffer(comptime T: type) type {
     return struct {
         const Self = @This();
@@ -21,6 +29,7 @@ pub fn FrameBuffer(comptime T: type) type {
         cond: Condition,
         max_size: usize,
         is_finished: bool,
+        closed: bool,
         allocator: std.mem.Allocator,
         ready: bool,
 
@@ -29,68 +38,104 @@ pub fn FrameBuffer(comptime T: type) type {
                 .frames = std.ArrayList(T).init(allocator),
                 .mutex = Mutex{},
                 .cond = Condition{},
-                .max_size = max_size,
+                .max_size = @max(max_size, 1),
                 .is_finished = false,
+                .closed = false,
                 .allocator = allocator,
                 .ready = false,
             };
         }
 
+        /// Frees every frame that was never popped. Both threads must be done with the buffer.
         pub fn deinit(self: *Self) void {
+            for (self.frames.items) |frame| {
+                self.allocator.free(frame.data);
+            }
             self.frames.deinit();
         }
 
-        pub fn push(self: *Self, frame: T) !void {
+        /// Blocks while the buffer is full. The caller keeps ownership of the frame on error.
+        pub fn push(self: *Self, frame: T) error{ Closed, OutOfMemory }!void {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            while (self.frames.items.len >= self.max_size) {
+            while (self.frames.items.len >= self.max_size and !self.closed) {
                 self.cond.wait(&self.mutex);
             }
+            if (self.closed) return error.Closed;
 
             try self.frames.append(frame);
-            self.cond.signal();
+            if (self.frames.items.len == self.max_size) {
+                self.ready = true;
+            }
+            self.cond.broadcast();
         }
 
+        /// Blocks while the buffer is empty. Returns null once the buffer is closed, or finished and drained.
         pub fn pop(self: *Self) ?T {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            while (self.frames.items.len == 0 and !self.is_finished) {
+            while (self.frames.items.len == 0 and !self.is_finished and !self.closed) {
                 self.cond.wait(&self.mutex);
             }
 
-            if (self.frames.items.len == 0) {
+            if (self.closed or self.frames.items.len == 0) {
                 return null;
             }
 
             const frame = self.frames.orderedRemove(0);
-            self.cond.signal();
+            self.cond.broadcast();
             return frame;
         }
 
+        /// Producer side: no more frames are coming. Frames already queued can still be popped.
         pub fn setFinished(self: *Self) void {
             self.mutex.lock();
             defer self.mutex.unlock();
             self.is_finished = true;
-            self.cond.broadcast();
-        }
-
-        pub fn setReady(self: *Self) void {
-            self.mutex.lock();
-            defer self.mutex.unlock();
             self.ready = true;
             self.cond.broadcast();
         }
 
+        /// Cancels both sides: blocked and later calls to push fail, and pop returns null.
+        pub fn close(self: *Self) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.closed = true;
+            self.cond.broadcast();
+        }
+
+        /// Blocks until the buffer has filled once, or no more frames are coming.
         pub fn waitUntilReady(self: *Self) void {
             self.mutex.lock();
             defer self.mutex.unlock();
-            while (!self.ready) {
+            while (!self.ready and !self.closed) {
                 self.cond.wait(&self.mutex);
             }
         }
     };
+}
+
+fn rationalToRate(rate: av.AVRational) ?f64 {
+    if (rate.num <= 0 or rate.den <= 0) return null;
+    return @as(f64, @floatFromInt(rate.num)) / @as(f64, @floatFromInt(rate.den));
+}
+
+/// Containers may report an unknown rate as 0/0.
+fn streamFrameRate(stream: *av.AVStream) f64 {
+    return rationalToRate(stream.r_frame_rate) orelse
+        rationalToRate(stream.avg_frame_rate) orelse
+        25;
+}
+
+fn validateFrameRate(rate: f64) !f64 {
+    if (!std.math.isFinite(rate) or rate <= 0) return error.InvalidFrameRate;
+    return rate;
+}
+
+fn bufferCapacity(frame_rate: f64) usize {
+    return @intFromFloat(std.math.clamp(frame_rate * buffer_seconds, 1, max_buffered_frames));
 }
 
 fn isGifOutput(args: core.CoreParams) bool {
@@ -389,6 +434,7 @@ fn createEncoder(
 
 const OutputContext = struct {
     ctx: *av.AVFormatContext,
+    enc_ctx: *av.AVCodecContext,
     video_stream: *av.AVStream,
     audio_stream: ?*av.AVStream,
 };
@@ -429,7 +475,7 @@ fn createOutputCtx(output_path: []const u8, enc_ctx: *av.AVCodecContext, audio_s
         return error.FailedToWriteHeader;
     }
 
-    return .{ .ctx = fmt_ctx.?, .video_stream = video_stream, .audio_stream = audio_out_stream };
+    return .{ .ctx = fmt_ctx.?, .enc_ctx = enc_ctx, .video_stream = video_stream, .audio_stream = audio_out_stream };
 }
 
 fn openAudioStream(fmt_ctx: *av.AVFormatContext) !AVStream {
@@ -459,10 +505,11 @@ pub fn processVideo(allocator: std.mem.Allocator, args: core.CoreParams) !void {
     var dec_ctx = try createDecoder(stream_info.stream);
     defer av.avcodec_free_context(@ptrCast(&dec_ctx));
 
-    var enc_ctx = try createEncoder(dec_ctx, stream_info.stream, args);
+    var enc_ctx: ?*av.AVCodecContext = null;
     defer av.avcodec_free_context(@ptrCast(&enc_ctx));
 
     if (args.output) |_| {
+        enc_ctx = try createEncoder(dec_ctx, stream_info.stream, args);
         if (args.scale > 0 and args.scale != 1.0) {
             const bs: usize = @intCast(args.block_size);
             const base_w: usize = @intCast(dec_ctx.width);
@@ -472,19 +519,18 @@ pub fn processVideo(allocator: std.mem.Allocator, args: core.CoreParams) !void {
             // Align to block size (and clamp to minimum 1)
             const aligned_w: usize = @max((if (bs > 0) scaled_w / bs * bs else scaled_w), 1);
             const aligned_h: usize = @max((if (bs > 0) scaled_h / bs * bs else scaled_h), 1);
-            enc_ctx.*.width = @intCast(aligned_w);
-            enc_ctx.*.height = @intCast(aligned_h);
+            enc_ctx.?.width = @intCast(aligned_w);
+            enc_ctx.?.height = @intCast(aligned_h);
         }
     }
 
-    const input_frame_rate = @as(f64, @floatFromInt(stream_info.stream.*.r_frame_rate.num)) /
-        @as(f64, @floatFromInt(stream_info.stream.*.r_frame_rate.den));
-    const target_frame_rate = args.frame_rate orelse input_frame_rate;
-    const frame_time_ns = @as(u64, @intFromFloat(1e9 / target_frame_rate));
+    const input_frame_rate = streamFrameRate(stream_info.stream);
+    const target_frame_rate = try validateFrameRate(args.frame_rate orelse input_frame_rate);
+    const frame_time_ns = std.math.lossyCast(u64, 1e9 / target_frame_rate);
     log.info("fps_in={d:.2} fps_out={d:.2} frame_ns={d}", .{ input_frame_rate, target_frame_rate, frame_time_ns });
 
     var audio_stream_info: ?AVStream = null;
-    if (args.keep_audio) {
+    if (args.keep_audio and args.output != null) {
         audio_stream_info = openAudioStream(input_ctx) catch |err| blk: {
             if (err == error.AudioStreamNotFound) {
                 log.info("No audio stream; continue without audio", .{});
@@ -497,9 +543,8 @@ pub fn processVideo(allocator: std.mem.Allocator, args: core.CoreParams) !void {
 
     var op: ?OutputContext = null;
     var t: term = undefined;
-    var frames = std.ArrayList(core.Image).init(allocator);
     if (args.output) |output| {
-        op = try createOutputCtx(output, enc_ctx, if (audio_stream_info) |asi| asi.stream else null);
+        op = try createOutputCtx(output, enc_ctx.?, if (audio_stream_info) |asi| asi.stream else null);
         // Set up progress bar
     } else {
         t = try term.init(allocator, args.ascii_chars);
@@ -514,43 +559,49 @@ pub fn processVideo(allocator: std.mem.Allocator, args: core.CoreParams) !void {
         } else {
             t.deinit();
         }
-        for (frames.items) |f| {
-            const img_len = f.height * f.width * f.channels;
-            allocator.free(f.data[0..img_len]);
-        }
-        frames.deinit();
     }
 
-    // Creates a FrameBuffer that holds enough frames for a 2 second buffer
-    var frame_buf = FrameBuffer(core.Image).init(allocator, @as(usize, @intFromFloat(target_frame_rate * 2)));
+    var view: term.TermSize = .{ .w = 0, .h = 0 };
+    if (op == null) {
+        view = .{ .w = t.size.w, .h = t.size.h -| reserved_rows };
+        if (view.w == 0 or view.h == 0) {
+            log.err("terminal is {d}x{d}, video playback needs at least 1 column and {d} rows", .{ t.size.w, t.size.h, reserved_rows + 1 });
+            return error.TerminalTooSmall;
+        }
+    }
+
+    var frame_buf = FrameBuffer(core.Image).init(allocator, bufferCapacity(target_frame_rate));
     defer frame_buf.deinit();
 
     const producer_thread = try std.Thread.spawn(
         .{},
         producerTask,
-        .{ allocator, &frame_buf, input_ctx, stream_info, audio_stream_info, dec_ctx, enc_ctx, op, t, args },
+        .{ allocator, &frame_buf, input_ctx, stream_info, audio_stream_info, dec_ctx, op, view, args },
     );
     defer producer_thread.join();
 
+    if (op != null) return;
+
+    // Consume the frames and render if we are targeting stdout.
+    // Closing on every exit path unblocks the producer before it is joined.
+    defer frame_buf.close();
+    frame_buf.waitUntilReady();
+
     var processed_frames: usize = 0;
     const start_time = std.time.nanoTimestamp();
-    var last_frame_time = std.time.nanoTimestamp();
-    if (args.output_type != core.OutputType.Stdout) return;
-
-    // Consume the frames and render if we are targeting stdout
-    frame_buf.waitUntilReady();
+    var last_frame_time = start_time;
     t.stats = .{
         .original_w = @intCast(dec_ctx.width),
         .original_h = @intCast(dec_ctx.height),
-        .new_w = t.size.w,
-        .new_h = t.size.h - 4,
+        .new_w = view.w,
+        .new_h = view.h,
     };
     try t.enableAsciiMode();
     defer t.disableAsciiMode() catch {};
 
     while (true) {
         const f = frame_buf.pop() orelse break;
-        defer stb.stbi_image_free(f.data.ptr);
+        defer allocator.free(f.data);
 
         const target_time: i128 = start_time + (@as(i128, processed_frames) * @as(i128, frame_time_ns));
         const curr_time = std.time.nanoTimestamp();
@@ -565,12 +616,13 @@ pub fn processVideo(allocator: std.mem.Allocator, args: core.CoreParams) !void {
         }
 
         const post_sleep_time = std.time.nanoTimestamp();
-        const elapsed_seconds = @as(f32, @floatFromInt(post_sleep_time - start_time)) / 1e9;
+        // Count the time this frame stays on screen, so the first frame has a rate too.
+        const elapsed_seconds = @as(f32, @floatFromInt(post_sleep_time - start_time + frame_time_ns)) / 1e9;
 
         processed_frames += 1;
         t.stats.frame_count = processed_frames;
         t.stats.fps = @as(f32, @floatFromInt(processed_frames)) / elapsed_seconds;
-        t.stats.frame_delay = @as(i64, @intCast(post_sleep_time - (start_time + ((processed_frames - 1) * frame_time_ns))));
+        t.stats.frame_delay = @as(i64, @intCast(post_sleep_time - target_time));
 
         const adjusted_data = if (args.auto_adjust)
             try core.autoBrightnessContrast(allocator, f, 1.0)
@@ -598,11 +650,11 @@ pub fn processVideo(allocator: std.mem.Allocator, args: core.CoreParams) !void {
         last_frame_time = curr_time;
     }
 
-    for (frames.items) |f| {
-        stb.stbi_image_free(f.data.ptr);
-    }
-
-    const avg_time = t.stats.total_time.? / @as(u128, t.stats.frame_count.?);
+    const frame_count = t.stats.frame_count orelse {
+        log.warn("no video frames were decoded", .{});
+        return;
+    };
+    const avg_time = t.stats.total_time.? / @as(u128, frame_count);
     t.stats.avg_frame_time = avg_time;
     std.debug.print("Average time for loop: {d}ms\n", .{t.stats.avg_frame_time.? / 1_000_000});
     std.debug.print("Total Time rendering: {d}ms\n", .{@divFloor((std.time.nanoTimestamp() - start_time), 1_000_000)});
@@ -615,11 +667,12 @@ fn producerTask(
     stream_info: AVStream,
     audio_stream_info: ?AVStream,
     dec_ctx: *av.AVCodecContext,
-    enc_ctx: *av.AVCodecContext,
     op: ?OutputContext,
-    t: term,
+    view: term.TermSize,
     args: core.CoreParams,
 ) !void {
+    defer frame_buf.setFinished();
+
     var total_frames: usize = undefined;
     var progress: std.Progress.Node = undefined;
     var root_node: std.Progress.Node = undefined;
@@ -670,7 +723,8 @@ fn producerTask(
     const is_gif_output = isGifOutput(args);
 
     var output_frame: ?*av.AVFrame = null;
-    if (!is_gif_output) {
+    if (op != null and !is_gif_output) {
+        const enc_ctx = op.?.enc_ctx;
         output_frame = av.av_frame_alloc();
         output_frame.?.*.format = enc_ctx.*.pix_fmt; // Use encoder's pixel format
         output_frame.?.*.width = enc_ctx.*.width;
@@ -695,26 +749,6 @@ fn producerTask(
     });
     defer av.sws_freeContext(sws_ctx);
 
-    var term_ctx: ?*av.struct_SwsContext = undefined;
-    var term_frame: *av.struct_AVFrame = undefined;
-    if (op == null) {
-        term_ctx = makeScaler(.{
-            .src_w = dec_ctx.width,
-            .src_h = dec_ctx.height,
-            .src_fmt = output_pix_fmt,
-            .dst_w = @intCast(t.size.w),
-            .dst_h = @intCast(t.size.h),
-            .dst_fmt = output_pix_fmt,
-        });
-        term_frame = av.av_frame_alloc();
-    }
-    defer {
-        if (op == null) {
-            av.sws_freeContext(term_ctx.?);
-            av.av_frame_free(&rgb_frame);
-        }
-    }
-
     // Set color space and range
     _ = av.sws_setColorspaceDetails(
         sws_ctx,
@@ -729,7 +763,7 @@ fn producerTask(
 
     // Only create output scaler for non-GIF formats
     var out_sws_ctx: ?*av.struct_SwsContext = null;
-    if (!is_gif_output) {
+    if (op != null and !is_gif_output) {
         out_sws_ctx = makeScaler(.{
             .src_w = rgb_frame.*.width,
             .src_h = rgb_frame.*.height,
@@ -746,6 +780,7 @@ fn producerTask(
     var gif_delay_ticks: i64 = 1; // default to 1 centisecond per frame
     defer if (gif_filter) |*gf| gf.deinit();
     if (op != null and is_gif_output) {
+        const enc_ctx = op.?.enc_ctx;
         gif_filter = try GifFilter.init(
             @intCast(rgb_frame.*.width),
             @intCast(rgb_frame.*.height),
@@ -787,6 +822,7 @@ fn producerTask(
                 );
                 frame_count += 1;
                 if (op) |output| {
+                    const enc_ctx = output.enc_ctx;
                     try convertFrameToAscii(allocator, rgb_frame, args);
                     if (is_gif_output and gif_filter != null) {
                         // Feed ASCII-modified RGB24 frame into filtergraph
@@ -850,11 +886,13 @@ fn producerTask(
                         .height = @intCast(rgb_frame.*.height),
                         .channels = 3,
                     };
-                    const resized_img = try core.resizeImage(allocator, f, t.size.w, t.size.h - 4);
-                    try frame_buf.push(resized_img);
-                    if (frame_count == frame_buf.max_size) {
-                        frame_buf.setReady();
-                    }
+                    const resized_img = try core.resizeImage(allocator, f, view.w, view.h);
+                    frame_buf.push(resized_img) catch |err| {
+                        allocator.free(resized_img.data);
+                        // The consumer has stopped, so there is nothing left to do.
+                        if (err == error.Closed) return;
+                        return err;
+                    };
                 }
                 if (args.output_type == core.OutputType.Video) {
                     root_node.completeOne();
@@ -889,6 +927,7 @@ fn producerTask(
 
     // Flush filters (for GIF) then encoder to ensure all delayed frames are written
     if (op) |output| {
+        const enc_ctx = output.enc_ctx;
         if (is_gif_output and gif_filter != null) {
             _ = av.av_buffersrc_add_frame_flags(gif_filter.?.src, null, 0);
             var filt_frame = av.av_frame_alloc();
@@ -1002,4 +1041,163 @@ fn getTotalFrames(fmt_ctx: *av.AVFormatContext, stream_info: AVStream) i64 {
     );
 
     return total_frames;
+}
+
+const TestFrame = struct { data: []u8 };
+
+fn testFrame(id: u8) !TestFrame {
+    const data = try std.testing.allocator.alloc(u8, 4);
+    @memset(data, id);
+    return .{ .data = data };
+}
+
+fn expectFrame(id: u8, frame: ?TestFrame) !void {
+    const f = frame orelse return error.TestExpectedFrame;
+    defer std.testing.allocator.free(f.data);
+    try std.testing.expectEqual(id, f.data[0]);
+}
+
+fn testProducer(buf: *FrameBuffer(TestFrame), count: u8, pushed: *usize) !void {
+    defer buf.setFinished();
+    for (0..count) |id| {
+        const frame = try testFrame(@intCast(id));
+        buf.push(frame) catch |err| {
+            std.testing.allocator.free(frame.data);
+            if (err == error.Closed) return;
+            return err;
+        };
+        pushed.* += 1;
+    }
+}
+
+test "FrameBuffer - drains queued frames in order after the producer finishes" {
+    var buf = FrameBuffer(TestFrame).init(std.testing.allocator, 4);
+    defer buf.deinit();
+
+    for (0..3) |id| try buf.push(try testFrame(@intCast(id)));
+    buf.setFinished();
+
+    for (0..3) |id| try expectFrame(@intCast(id), buf.pop());
+    try std.testing.expect(buf.pop() == null);
+    try std.testing.expect(buf.pop() == null);
+}
+
+test "FrameBuffer - a stream shorter than the buffer still becomes ready" {
+    var buf = FrameBuffer(TestFrame).init(std.testing.allocator, 60);
+    defer buf.deinit();
+
+    var pushed: usize = 0;
+    const producer = try Thread.spawn(.{}, testProducer, .{ &buf, 3, &pushed });
+    defer producer.join();
+    defer buf.close();
+
+    buf.waitUntilReady();
+    for (0..3) |id| try expectFrame(@intCast(id), buf.pop());
+    try std.testing.expect(buf.pop() == null);
+}
+
+test "FrameBuffer - an empty stream becomes ready and ends" {
+    var buf = FrameBuffer(TestFrame).init(std.testing.allocator, 60);
+    defer buf.deinit();
+
+    var pushed: usize = 0;
+    const producer = try Thread.spawn(.{}, testProducer, .{ &buf, 0, &pushed });
+    defer producer.join();
+    defer buf.close();
+
+    buf.waitUntilReady();
+    try std.testing.expect(buf.pop() == null);
+}
+
+test "FrameBuffer - becomes ready once full" {
+    var buf = FrameBuffer(TestFrame).init(std.testing.allocator, 2);
+    defer buf.deinit();
+
+    try buf.push(try testFrame(0));
+    try std.testing.expect(!buf.ready);
+    try buf.push(try testFrame(1));
+    try std.testing.expect(buf.ready);
+    buf.waitUntilReady();
+}
+
+test "FrameBuffer - closing unblocks a full producer and frees queued frames" {
+    var buf = FrameBuffer(TestFrame).init(std.testing.allocator, 2);
+    defer buf.deinit();
+
+    var pushed: usize = 0;
+    const producer = try Thread.spawn(.{}, testProducer, .{ &buf, 100, &pushed });
+
+    buf.waitUntilReady();
+    try expectFrame(0, buf.pop());
+    buf.close();
+    producer.join();
+
+    try std.testing.expect(pushed < 100);
+    try std.testing.expect(buf.frames.items.len > 0);
+    try std.testing.expect(buf.pop() == null);
+}
+
+test "FrameBuffer - closing unblocks a consumer waiting for frames" {
+    var buf = FrameBuffer(TestFrame).init(std.testing.allocator, 2);
+    defer buf.deinit();
+
+    const Consumer = struct {
+        fn run(b: *FrameBuffer(TestFrame), got_frame: *bool) void {
+            b.waitUntilReady();
+            got_frame.* = b.pop() != null;
+        }
+    };
+    var got_frame = true;
+    const consumer = try Thread.spawn(.{}, Consumer.run, .{ &buf, &got_frame });
+    buf.close();
+    consumer.join();
+
+    try std.testing.expect(!got_frame);
+}
+
+test "FrameBuffer - push after close leaves the frame with the caller" {
+    var buf = FrameBuffer(TestFrame).init(std.testing.allocator, 2);
+    defer buf.deinit();
+
+    buf.close();
+    const frame = try testFrame(0);
+    defer std.testing.allocator.free(frame.data);
+    try std.testing.expectError(error.Closed, buf.push(frame));
+}
+
+test "FrameBuffer - a capacity of one or zero passes every frame through" {
+    for ([_]usize{ 0, 1 }) |max_size| {
+        var buf = FrameBuffer(TestFrame).init(std.testing.allocator, max_size);
+        defer buf.deinit();
+        try std.testing.expectEqual(@as(usize, 1), buf.max_size);
+
+        var pushed: usize = 0;
+        const producer = try Thread.spawn(.{}, testProducer, .{ &buf, 50, &pushed });
+        defer producer.join();
+        defer buf.close();
+
+        buf.waitUntilReady();
+        for (0..50) |id| try expectFrame(@intCast(id), buf.pop());
+        try std.testing.expect(buf.pop() == null);
+    }
+}
+
+test "frame rate - unusable values are rejected or replaced" {
+    for ([_]f64{ 0, -1, std.math.nan(f64), std.math.inf(f64) }) |rate| {
+        try std.testing.expectError(error.InvalidFrameRate, validateFrameRate(rate));
+    }
+    try std.testing.expectEqual(@as(f64, 0.25), try validateFrameRate(0.25));
+
+    var stream = std.mem.zeroes(av.AVStream);
+    try std.testing.expectEqual(@as(f64, 25), streamFrameRate(&stream));
+    stream.avg_frame_rate = .{ .num = 12, .den = 1 };
+    try std.testing.expectEqual(@as(f64, 12), streamFrameRate(&stream));
+    stream.r_frame_rate = .{ .num = 30, .den = 1 };
+    try std.testing.expectEqual(@as(f64, 30), streamFrameRate(&stream));
+}
+
+test "frame rate - buffer capacity stays within bounds" {
+    try std.testing.expectEqual(@as(usize, 1), bufferCapacity(0.25));
+    try std.testing.expectEqual(@as(usize, 60), bufferCapacity(30));
+    try std.testing.expectEqual(@as(usize, max_buffered_frames), bufferCapacity(1e30));
 }
