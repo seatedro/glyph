@@ -86,7 +86,7 @@ fn resizeFilterMitchell(t: f32) f32 {
 }
 
 const FilterSupport = struct {
-    comptime filter: fn (f32) f32 = resizeFilterLanczos3,
+    filter: fn (f32) f32,
     support: f32,
 };
 
@@ -104,15 +104,14 @@ fn getFilterInfo(filter_type: FilterType) FilterSupport {
 }
 
 const ContribInfo = struct {
-    first: u16,
-    n: u16,
+    first: u32,
+    n: u32,
 };
 
 const ResizeWeights = struct {
     weights: []f32,
     contrib: []ContribInfo,
     width: f32,
-    res: i32,
     allocator: std.mem.Allocator,
 
     fn deinit(self: *ResizeWeights) void {
@@ -123,129 +122,66 @@ const ResizeWeights = struct {
 
 fn makeWeights(
     allocator: std.mem.Allocator,
-    from_res: i32,
-    to_res: i32,
+    from_res: usize,
+    to_res: usize,
     comptime filter_fn: fn (f32) f32,
     comptime support: f32,
 ) !ResizeWeights {
-    var result = ResizeWeights{
-        .res = to_res,
-        .width = undefined,
-        .weights = undefined,
-        .contrib = undefined,
-        .allocator = allocator,
-    };
-
     const scale = @as(f32, @floatFromInt(to_res)) / @as(f32, @floatFromInt(from_res));
     const delta = (0.5 / scale) - 0.5;
-    result.width = support;
-    result.width = if (scale < 1) result.width / scale else result.width;
+    // Downscaling stretches the filter over more source pixels.
+    const filter_scale = @min(scale, 1);
+    const width = support / filter_scale;
 
-    const weights_step = @as(usize, @intFromFloat(result.width * 2 + 1 + 1));
-    result.weights = try allocator.alloc(f32, weights_step * @as(usize, @intCast(to_res)));
-    result.contrib = try allocator.alloc(ContribInfo, @as(usize, @intCast(to_res)));
+    const weights_step = @as(usize, @intFromFloat(width * 2 + 1 + 1));
+    const weights = try allocator.alloc(f32, weights_step * to_res);
+    errdefer allocator.free(weights);
+    const contrib = try allocator.alloc(ContribInfo, to_res);
+    errdefer allocator.free(contrib);
 
     const min_weight: f32 = @as(f32, 1.0) / (1 << 10);
 
-    if (scale < 1.0) {
-        var w_idx: usize = 0;
-        for (0..@as(usize, @intCast(to_res))) |i| {
-            const center = @as(f32, @floatFromInt(i)) / scale + delta;
-            var left = @as(i32, @intFromFloat(center - result.width + 1));
-            if (left < 0) left = 0;
-            var right = @as(i32, @intFromFloat(center + result.width));
-            if (right < 0) right = 0;
+    var w_idx: usize = 0;
+    for (contrib, 0..) |*c, i| {
+        const center = @as(f32, @floatFromInt(i)) / scale + delta;
+        const end = @min(@as(usize, @intFromFloat(@max(center + width, 0))) + 1, from_res);
+        const start = @min(@as(usize, @intFromFloat(@max(center - width + 1, 0))), end);
 
-            var n: u16 = 0;
-            var first: i32 = std.math.maxInt(i32);
-            var total_weight: f32 = 0;
+        var n: u32 = 0;
+        var first: usize = 0;
+        var total_weight: f32 = 0;
 
-            for (@as(usize, @intCast(left))..@as(usize, @intCast(right)) + 1) |j_usize| {
-                const j = @as(i32, @intCast(j_usize));
-                if (j >= 0 and j < from_res) {
-                    var w = center - @as(f32, @floatFromInt(j));
-                    w = filter_fn(w * scale) * scale;
-
-                    if (j < first) first = j;
-                    if (j == first and (w > -min_weight and w < min_weight)) {
-                        first = std.math.maxInt(i32); // not first!
-                    } else {
-                        result.weights[w_idx] = w;
-                        w_idx += 1;
-                        n += 1;
-                        total_weight += w;
-                    }
-                }
+        for (start..end) |j| {
+            const w = filter_fn((center - @as(f32, @floatFromInt(j))) * filter_scale);
+            if (n == 0) {
+                if (@abs(w) < min_weight) continue; // not first!
+                first = j;
             }
-
-            // Trim trailing low weights
-            while (n > 1 and @abs(result.weights[w_idx - 1]) < min_weight) {
-                n -= 1;
-                total_weight -= result.weights[w_idx - 1];
-                w_idx -= 1;
-            }
-
-            // Normalize weights
-            if (total_weight < (1 - min_weight)) {
-                const weight_scale = 1.0 / total_weight;
-                for (0..n) |j| {
-                    result.weights[w_idx - n + j] *= weight_scale;
-                }
-            }
-
-            result.contrib[i] = .{ .n = n, .first = @intCast(first) };
+            weights[w_idx + n] = w;
+            n += 1;
+            total_weight += w;
         }
-    } else {
-        var w_idx: usize = 0;
-        for (0..@as(usize, @intCast(to_res))) |i| {
-            const center = @as(f32, @floatFromInt(i)) / scale + delta;
-            var left = @as(i32, @intFromFloat(center - result.width + 1));
-            if (left < 0) left = 0;
-            var right = @as(i32, @intFromFloat(center + result.width));
-            if (right < 0) right = 0;
 
-            var n: u16 = 0;
-            var first: i32 = std.math.maxInt(i32);
-            var total_weight: f32 = 0;
-
-            for (@as(usize, @intCast(left))..@as(usize, @intCast(right)) + 1) |j_i32| {
-                const j = @as(i32, @intCast(j_i32));
-                if (j >= 0 and j < from_res) {
-                    var w = center - @as(f32, @floatFromInt(j));
-                    w = filter_fn(w);
-
-                    if (j < first) first = j;
-                    if (j == first and (w > -min_weight and w < min_weight)) {
-                        first = std.math.maxInt(i32); // not first!
-                    } else {
-                        result.weights[w_idx] = w;
-                        w_idx += 1;
-                        n += 1;
-                        total_weight += w;
-                    }
-                }
-            }
-
-            // Trim trailing low weights
-            while (n > 1 and @abs(result.weights[w_idx - 1]) < min_weight) {
-                n -= 1;
-                total_weight -= result.weights[w_idx - 1];
-                w_idx -= 1;
-            }
-
-            // Normalize weights
-            if (total_weight < (1 - min_weight)) {
-                const weight_scale = 1.0 / total_weight;
-                for (0..n) |j| {
-                    result.weights[w_idx - n + j] *= weight_scale;
-                }
-            }
-
-            result.contrib[i] = .{ .n = n, .first = @intCast(first) };
+        // Trim trailing low weights
+        while (n > 1 and @abs(weights[w_idx + n - 1]) < min_weight) {
+            n -= 1;
+            total_weight -= weights[w_idx + n];
         }
+
+        if (n == 0 or total_weight == 0) {
+            // Every output pixel needs a source, so fall back to the nearest one
+            first = @min(@as(usize, @intFromFloat(@max(@round(center), 0))), from_res - 1);
+            weights[w_idx] = 1;
+            n = 1;
+        } else {
+            for (weights[w_idx..][0..n]) |*w| w.* /= total_weight;
+        }
+
+        c.* = .{ .first = @intCast(first), .n = n };
+        w_idx += n;
     }
 
-    return result;
+    return .{ .weights = weights, .contrib = contrib, .width = width, .allocator = allocator };
 }
 
 /// Generic resize function that works with any image type with
@@ -267,8 +203,8 @@ pub fn resizeImage(
     const filter_info = comptime getFilterInfo(filter_type);
     var wx = try makeWeights(
         allocator,
-        @intCast(img.width),
-        @intCast(new_width),
+        img.width,
+        new_width,
         filter_info.filter,
         filter_info.support,
     );
@@ -276,8 +212,8 @@ pub fn resizeImage(
 
     var wy = try makeWeights(
         allocator,
-        @intCast(img.height),
-        @intCast(new_height),
+        img.height,
+        new_height,
         filter_info.filter,
         filter_info.support,
     );
@@ -303,6 +239,7 @@ pub fn resizeImage(
 
     var scanline_h: usize = 0;
     var scanline_v: usize = 0;
+    var wy_idx: usize = 0;
 
     while (scanline_v < new_height) {
         if (scanline_h < img.height) {
@@ -344,13 +281,12 @@ pub fn resizeImage(
             // Process vertical scanline
             const first = wy.contrib[scanline_v].first;
             const n = wy.contrib[scanline_v].n;
-            var w_idx: usize = 0;
 
             @memset(ftmp, 0.5);
 
             for (0..n) |j| {
                 const src_idx = (first + j) % ring_size;
-                const weight = wy.weights[w_idx + j];
+                const weight = wy.weights[wy_idx + j];
                 const hrow = ring_buf[src_idx * new_width * img.channels ..];
                 var i: usize = 0;
                 while (i < new_width) : (i += 1) {
@@ -371,7 +307,7 @@ pub fn resizeImage(
                 }
             }
 
-            w_idx += n;
+            wy_idx += n;
             scanline_v += 1;
         }
     }
@@ -382,4 +318,39 @@ pub fn resizeImage(
         .height = new_height,
         .channels = img.channels,
     };
+}
+
+test "makeWeights - weights sum to one and stay in range" {
+    const cases = [_][2]usize{
+        .{ 1, 1 },     .{ 1, 7 },       .{ 100, 200 }, .{ 100, 50 }, .{ 3000, 20 },
+        .{ 1023, 1 },  .{ 1024, 1 },    .{ 6000, 1 },  .{ 6000, 5 }, .{ 70000, 35000 },
+        .{ 70000, 1 }, .{ 200000, 97 }, .{ 7, 1200 },
+    };
+    inline for (comptime std.meta.tags(FilterType)) |filter_type| {
+        const info = comptime getFilterInfo(filter_type);
+        for (cases) |case| {
+            const from, const to = case;
+            var w = try makeWeights(std.testing.allocator, from, to, info.filter, info.support);
+            defer w.deinit();
+
+            var w_idx: usize = 0;
+            for (w.contrib) |c| {
+                try std.testing.expect(c.n > 0);
+                try std.testing.expect(c.first + c.n <= from);
+                var sum: f32 = 0;
+                for (w.weights[w_idx..][0..c.n]) |weight| sum += weight;
+                try std.testing.expectApproxEqAbs(1, sum, 1e-3);
+                w_idx += c.n;
+            }
+        }
+    }
+}
+
+test "makeWeights - frees partial results when allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var w = try makeWeights(allocator, 100, 50, resizeFilterLanczos3, 3);
+            w.deinit();
+        }
+    }.run, .{});
 }
